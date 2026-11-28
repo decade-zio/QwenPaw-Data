@@ -16,7 +16,7 @@ import subprocess
 import sys
 from typing import Iterable
 
-CONTAINER_PREFIX = "dataaxon-ws-"
+CONTAINER_PREFIX = "qwenpaw-data-neo4j-"
 
 #: The endpoints served by the compose-managed instances. A workspace on one
 #: of them has no container of its own.

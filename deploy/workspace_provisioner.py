@@ -44,7 +44,9 @@ from typing import Any
 from qwenpaw_data_auth.database import get_db, query_one
 
 DEFAULT_IMAGE = "neo4j:5.20-community"
-CONTAINER_PREFIX = "dataaxon-ws-"
+#: Container and volume prefix. Matches the compose services of this
+#: deployment, so every container it owns is named alike.
+CONTAINER_PREFIX = "qwenpaw-data-neo4j-"
 NEO4J_PORT = 7687
 NETWORK_ENV = "QWENPAW_DATA_DOCKER_NETWORK"
 
