@@ -54,6 +54,24 @@ ENV PATH="/opt/qwenpaw-data/.venv/bin:${PATH}"
 
 RUN python3 -m venv "${VIRTUAL_ENV}"
 
+# The Docker CLI lets the provisioner start one Neo4j instance per workspace
+# against the host daemon (the socket is mounted at run time). Only the client
+# is installed: the daemon stays on the host. The static build comes from the
+# Aliyun Docker CE mirror, so no other registry is involved.
+#
+# An explicit version is required: the Debian `docker.io` package is 20.10,
+# whose API level (1.41) is below the minimum a modern daemon accepts (1.44).
+ARG DOCKER_CLI_VERSION=29.2.1
+ARG DOCKER_CLI_ARCH=x86_64
+RUN set -eux; \
+    curl -fsSL \
+        "https://mirrors.aliyun.com/docker-ce/linux/static/stable/${DOCKER_CLI_ARCH}/docker-${DOCKER_CLI_VERSION}.tgz" \
+        -o /tmp/docker-cli.tgz; \
+    tar -xzf /tmp/docker-cli.tgz -C /tmp docker/docker; \
+    install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
+    rm -rf /tmp/docker-cli.tgz /tmp/docker; \
+    docker --version
+
 # The released wheels carry the browser applications for the Console, so no
 # Node.js build is needed at image build time.
 #

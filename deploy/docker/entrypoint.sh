@@ -81,14 +81,17 @@ wait_for_console() {
 
 wait_for "Auth API" "http://127.0.0.1:${AUTH_PORT}/api/health"
 
-# --- Workspace provisioner -------------------------------------------------
-# The upstream provisioner starts one Neo4j container per workspace, which
-# needs a Docker daemon. This deployment shares one Neo4j instance and runs
-# the agent with the `local` backend, so the worker here points a queued
-# Workspace at that shared instance instead of creating another one.
+# --- Workspace provisioner --------------------------------------------------
+# Starts one Neo4j container per queued Workspace, the way the upstream
+# provisioner does. The container joins this deployment's Docker network and
+# is addressed by container name — inside a container, loopback is the
+# container itself, so the upstream "bolt://127.0.0.1:<port>" form does not
+# apply here.
 #
-# Graph isolation does not depend on a separate instance: every node carries
-# a `workspace_id` that the store compares on every read.
+# A Workspace needs its own instance: node keys are derived from business
+# identity and do not include `workspace_id`, and the uniqueness constraint
+# sits on `key` alone, so two Workspaces in one database would generate the
+# same key and collide on write.
 python /usr/local/bin/qwenpaw-provisioner.py --dsn "${QWENPAW_DATA_DB_URL}" &
 PIDS="${PIDS} $!"
 

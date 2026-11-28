@@ -11,12 +11,15 @@
 | 容器 | 内容 |
 | --- | --- |
 | `app` | Auth 控制面、Context（DataBridge）、Host 运行时、Console 门户、nginx。 |
-| `neo4j` | 该工作空间的图存储。 |
+| `neo4j` | 默认工作空间的图存储。 |
 
 **五个应用服务放在同一个容器里**，原因有两个：
 
 1. Console 包只接受回环地址的对端（`Loopback only`），跨容器必须走网络，会被拒绝。
 2. nginx 是唯一对外发布的监听者，容器只需暴露一个端口。
+
+第二个工作空间需要自己的图存储，provisioner 会按需起一个 Neo4j 容器（见
+「工作空间与 Neo4j」一节）。
 
 nginx 同时负责把 `/api/platform/*`、`/cm-api/`、`/databridge/` 等路径转发到对应的内部服务，并把 `console-config.js` 重写成浏览器直连登录模式。
 
@@ -26,9 +29,13 @@ nginx 同时负责把 `/api/platform/*`、`/cm-api/`、`/databridge/` 等路径�
 | --- | --- |
 | PyPI | `https://mirrors.aliyun.com/pypi/simple/` |
 | Debian | `mirrors.aliyun.com` |
+| Docker CE 静态包 | `https://mirrors.aliyun.com/docker-ce/linux/static/stable/` |
 | 前端 npm | `https://registry.npmmirror.com` |
 
 构建用的是 PyPI 上**已发布**的 wheel（`qwenpaw-data-{cli,console,context,auth}`），不编译前端，因此不需要 Node.js。构建时间约 1.5 分钟。
+
+Docker CLI 从阿里云的 Docker CE 镜像站取静态包（约 9 秒 / 84 MB），只用客户端，
+daemon 仍在宿主上。
 
 ## 快速开始
 
@@ -180,29 +187,80 @@ docker exec qwenpaw-data-app python /usr/local/bin/qwenpaw-sync-models.py --over
 
 > 补充：**关系型数据**（数据源、会话、产物等）确实靠 `workspace_id` 列隔离，共享库是安全的。受影响的只有 Neo4j 图节点。所以「换工作空间后数据源列表互不可见」这类验证会通过，但那只证明关系型隔离，不能用来判断图谱安全性。
 
-### 本部署的处理
+### 本部署的处理：按需创建实例
 
-本部署只有**一个租户、一个工作空间、一个 Neo4j**，因此不需要任何实例分配逻辑。provisioner（`deploy/workspace_provisioner.py`，entrypoint 后台启动）只做两件事：
+provisioner（`deploy/workspace_provisioner.py`，entrypoint 后台启动）给每个工作空间
+**动态创建**一个独立的 Neo4j 容器：
 
-* 对已经登记了 `endpoint_ref` 的工作空间：装 schema + 激活。
-* 对没有登记的工作空间：**如果实例已被占用就拒绝**，把原因写进 `onboarding_error`，而不是悄悄共享——那样以后写入时才会炸。
+1. 领取队列里的工作空间（原子 UPDATE，多 worker 安全）；
+2. `docker run` 起一个 `dataaxon-ws-<workspace_id>` 容器；
+3. 等它 Bolt 端口就绪；
+4. 装图谱 schema；
+5. 激活工作空间。
 
-拒绝信息长这样：
+日志长这样：
 
 ```
-[provisioner] workspace <id> failed: RuntimeError:
-This deployment serves one Workspace from a single Neo4j instance: node keys
-are not scoped by workspace, so a second Workspace in the same database would
-collide on write. Give this Workspace its own Neo4j instance and register the
-endpoint, or keep using the existing one. Already in use: bolt://neo4j:7687
+[provisioner] provisioning workspace 09d9d3a5ba834f15 (tenant dbeda033bd5340a7)
+[provisioner] starting dataaxon-ws-09d9d3a5ba834f15 on network qwenpaw-data_qwenpaw-data
+[provisioner] dataaxon-ws-09d9d3a5ba834f15 answers on bolt://dataaxon-ws-09d9d3a5ba834f15:7687
+[provisioner] workspace 09d9d3a5ba834f15 ready on bolt://dataaxon-ws-09d9d3a5ba834f15:7687
 ```
 
-所以界面上给**第二个**工作空间点「创建 Neo4j」会失败——这是有意的，避免数据损坏。日常使用不需要碰这个按钮：默认工作空间已经就绪。
+界面上给工作空间点「创建 Neo4j」，就会走到这条路径。
+
+### 与上游的两处不同
+
+上游（`scripts/common/provision_workspace_neo4j.py`）的实现是**宿主视角**的：
+
+| | 上游 | 本部署 |
+| --- | --- | --- |
+| 寻址 | `-p 127.0.0.1::7687` → `bolt://127.0.0.1:<port>` | 加入同一 Docker 网络 → `bolt://<容器名>:7687` |
+| 凭据 | 每个容器随机密码，写进 per-workspace 的 secret 文件 | 全部实例共用 `.env` 里的 `NEO4J_SECRET` |
+| 数据目录 | 宿主路径（`--data-root` 下） | 具名 Docker 卷 |
+
+第一处是**必须的**：容器里的 `127.0.0.1` 指向容器自己，不是宿主，所以上游那种
+「发布宿主端口再用回环访问」在容器内根本走不通。
+
+第二处是简化：实例都留在本部署的网络里，一份 `NEO4J_SECRET` 服务所有实例，
+省掉 per-workspace 的 secret 文件。
+
+### 前提条件
+
+容器需要能访问 Docker daemon，所以 compose 里挂了 socket：
+
+```yaml
+volumes:
+  - /var/run/docker.sock:/var/run/docker.sock
+```
+
+镜像里装了 Docker CLI（静态版，从阿里云 Docker CE 镜像站取，约 9 秒 / 84 MB）。
+
+> **安全提醒**：挂 socket 等于把宿主 daemon 的权限给了这个容器 —— 它能启动任何
+> 镜像、挂载任何宿主路径。当前只跑一个租户，这是可接受的取舍；多租户环境
+> 应当换成上游的「预启动实例池」模式（`DP_NEO4J_POOL_MANIFEST`），那种模式
+> 完全不需要 Docker 权限。
+
+### 清理
+
+删除工作空间时，对应的实例容器和卷要一并删：
+
+```bash
+docker rm -f dataaxon-ws-<workspace_id>
+docker volume rm dataaxon-ws-<workspace_id>-data dataaxon-ws-<workspace_id>-logs
+```
+
+`qwenpaw-cleanup.py` 只删控制面的行，不碰容器。
 
 ### 需要多个工作空间时
 
-1. **加 Neo4j 实例**（符合上游设计）：在 `docker-compose.yml` 里复制 `neo4j` 服务，改 `container_name` / `hostname` / 卷名，然后给新工作空间登记 `endpoint_ref=bolt://neo4j-2:7687`（用 `qwenpaw-bootstrap.py --neo4j-uri` 或直接写控制面）。每个实例约 500MB 内存。
-2. **改节点 key 生成规则**：把 `workspace_id` 加进 `KeySpec.parts`，这样单个 Neo4j 就能安全服务多个工作空间。省内存，但要维护一个偏离上游的补丁，升级时需重新应用（当前图谱为空，无迁移负担）。
+按需创建已经覆盖了，不需要预先声明任何东西。另有两条路：
+
+1. **预启动实例池**（上游的多租户做法）：不用 Docker 权限，代价是实例数固定，
+   先用先占。
+2. **改节点 key 生成规则**：把 `workspace_id` 加进 `KeySpec.parts`，这样单个
+   Neo4j 就能安全服务多个工作空间。省内存，但要维护一个偏离上游的补丁，升级
+   时需重新应用（当前图谱为空，无迁移负担）。
 
 ### 租户也一样
 
@@ -428,7 +486,7 @@ print(sorted(SqlExecutor._registry))"
 | 脚本 | 用途 |
 | --- | --- |
 | `qwenpaw-bootstrap.py` | 创建平台管理员 + 唯一租户 + 默认工作空间 |
-| `qwenpaw-provisioner.py` | 后台队列 worker（entrypoint 已自动启动） |
+| `qwenpaw-provisioner.py` | 后台队列 worker，给每个工作空间创建 Neo4j 实例（entrypoint 已自动启动） |
 | `qwenpaw-sync-models.py` | 把 `.env` 的模型配置同步到运行时配置 |
 | `qwenpaw-cleanup.py` | 删除租户或工作空间（发布版没有租户删除接口） |
 

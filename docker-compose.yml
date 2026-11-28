@@ -13,9 +13,9 @@
 #            listener.
 #   neo4j  — the graph store for that workspace.
 #
-# One workspace, one Neo4j: node keys are derived from business identity and
-# do not include `workspace_id`, so two workspaces in one database would
-# compute the same key and collide on write. The provisioner enforces this.
+# A second workspace gets its own Neo4j container, started on demand by the
+# provisioner through the Docker socket. It joins this deployment's network
+# and is addressed by container name.
 #
 # The images install the released PyPI wheels through the Aliyun mirror, so
 # no Node.js build is needed.
@@ -24,7 +24,11 @@ name: qwenpaw-data
 
 services:
   # ---------------------------------------------------------------------
-  # Graph store for the single workspace.
+  # Graph store for the default workspace.
+  #
+  # Every workspace needs its own instance: node keys are built from business
+  # identity and do not include `workspace_id`, so two workspaces in one
+  # database would compute the same key and collide on write.
   # ---------------------------------------------------------------------
   neo4j:
     image: neo4j:5.20-community
@@ -100,11 +104,13 @@ services:
       QWENPAW_DATA_CORS_ALLOW_ORIGINS: ${QWENPAW_DATA_CORS_ALLOW_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
       AUTH_COOKIE_DOMAIN: ${AUTH_COOKIE_DOMAIN:-}
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
-      # The agent runs its analysis code in this process: no sandbox, and the
-      # container needs no Docker access.
+      # The agent runs its analysis code in this process: no sandbox.
       QWENPAW_DATA_WORKSPACE_BACKEND: ${QWENPAW_DATA_WORKSPACE_BACKEND:-local}
       QWENPAW_DATA_WORKSPACE_DATA_ROOT: /data/qwenpaw-data/workspaces
       QWENPAW_DATA_WORKSPACE_SECRET_ROOT: /data/qwenpaw-data/workspaces/.secrets
+      # The provisioner starts one Neo4j container per additional workspace.
+      # The image is pulled on demand when it is not present yet.
+      NEO4J_COMMUNITY_IMAGE: ${NEO4J_COMMUNITY_IMAGE:-neo4j:5.20-community}
       # Graph store.
       NEO4J_URI: bolt://neo4j:7687
       NEO4J_USER: ${NEO4J_USER:-neo4j}
@@ -123,6 +129,11 @@ services:
     volumes:
       - app_data:/data/qwenpaw-data
       - ./deploy/nginx.docker.conf:/etc/nginx/conf.d/default.conf:ro
+      # The provisioner starts a Neo4j container for every additional
+      # workspace, which needs the Docker daemon. Mounting the socket grants
+      # this container the host daemon's authority — keep the image
+      # trustworthy and the published port bound to loopback.
+      - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - qwenpaw-data
     restart: unless-stopped
