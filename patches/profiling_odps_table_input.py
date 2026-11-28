@@ -100,13 +100,13 @@ class OdpsSourceTableInput(SqlTableInput):
         if frame is None or frame.empty:
             return frame
         frame = frame.copy()
-        # 表名带 project 前缀，与语义层的两段全名口径一致。
         frame["table_schema"] = project
-        frame["table_name"] = project + "." + frame["table_name"].astype(str)
+        # ``table_name`` 保持**短名**（与 PG 版一致）：下游的白名单匹配
+        # （``dataset_derived_from_tables_include_patterns``）匹配的是不带
+        # schema 的对象名，全名另放在 ``table_fullname``。
+        frame["table_fullname"] = project + "." + frame["table_name"].astype(str)
         self._table_references = {
-            str(row.table_name): self.quote_ident(
-                str(row.table_name).rpartition(".")[2]
-            )
+            str(row.table_name): self.quote_ident(str(row.table_name))
             for row in frame.itertuples(index=False)
         }
         return frame
@@ -146,7 +146,6 @@ class OdpsSourceTableInput(SqlTableInput):
             f"SELECT DISTINCT {self.quote_ident(column_name)} AS v "
             f"FROM {source} LIMIT {self.config.input_table_enums_max_distinct}"
         )
-
     def quote_ident(self, name: str) -> str:
         """ODPS 用反引号。名字里的反引号要加倍。"""
         return "`" + str(name).replace("`", "``") + "`"

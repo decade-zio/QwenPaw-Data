@@ -106,13 +106,16 @@ class MySQLSourceTableInput(SqlTableInput):
         frame = frame.copy()
         frame["table_fullname"] = frame["table_schema"] + "." + frame["table_name"]
         for row in frame.itertuples(index=False):
-            self._table_references[row.table_fullname] = (
+            self._table_references[row.table_name] = (
                 f"{self.quote_ident(row.table_schema)}.{self.quote_ident(row.table_name)}"
             )
-            self._table_schemas[row.table_fullname] = str(row.table_schema)
+            self._table_schemas[row.table_name] = str(row.table_schema)
         # MySQL 的分区表语义与 PG 不同，不做「日期后缀表归并」——
         # 归并出的基表名在库里并不存在，后续查询会整体扑空。
-        frame["table_name"] = frame["table_fullname"]
+        #
+        # ``table_name`` 保持**短名**（与 PG 版一致）：下游的白名单匹配
+        # （``dataset_derived_from_tables_include_patterns``）匹配的是不带
+        # schema 的对象名，全名另放在 ``table_fullname``。
         return frame
 
     def sql_tables(self) -> str:
@@ -129,31 +132,19 @@ class MySQLSourceTableInput(SqlTableInput):
         )
 
     def sql_columns(self, table_name: str) -> str:
-        reference = self._table_references.get(table_name)
-        if reference is None:
-            # 表名带 database 前缀时拆开；裸表名回落空 schema。
-            schema, _, bare = str(table_name).rpartition(".")
-            if not bare:
-                schema, bare = "", str(table_name)
-            reference = (
-                f"{self.quote_ident(schema)}.{self.quote_ident(bare)}"
-                if schema
-                else self.quote_ident(bare)
-            )
-        schema_literal = quote_literal(self._schema_of(table_name))
         return _SQL_COLUMNS.format(
-            schema_literal=schema_literal,
+            schema_literal=quote_literal(self._schema_of(table_name)),
             table_literal=quote_literal(self._bare_of(table_name)),
         )
 
     def _schema_of(self, table_name: str) -> str:
         """取表所在的 database。"""
-        reference = self._table_references.get(table_name)
-        if reference is not None:
-            schema, _, _ = str(table_name).rpartition(".")
-            return schema or ""
-        schema, _, bare = str(table_name).rpartition(".")
-        return schema if bare else ""
+        schema = self._table_schemas.get(str(table_name))
+        if schema is not None:
+            return schema
+        # 名字带 database 前缀时拆开；裸表名回落空 schema。
+        prefix, _, bare = str(table_name).rpartition(".")
+        return prefix if bare else ""
 
     def _bare_of(self, table_name: str) -> str:
         """取不含 database 前缀的表名。"""
@@ -166,11 +157,9 @@ class MySQLSourceTableInput(SqlTableInput):
         column_name: str,
         partition: str | None,
     ) -> str:
-        source = self._table_references.get(table_name)
+        source = self._table_references.get(str(table_name))
         if source is None:
-            source = self.sql_columns(table_name) and self.quote_ident(
-                self._bare_of(table_name)
-            )
+            source = self.quote_ident(self._bare_of(table_name))
         # MySQL 的分区裁剪需要分区键名，普通表没有分区键，因此不做裁剪。
         return (
             f"SELECT DISTINCT {self.quote_ident(column_name)} AS v "

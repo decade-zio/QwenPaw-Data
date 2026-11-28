@@ -211,7 +211,6 @@ endpoint, or keep using the existing one. Already in use: bolt://neo4j:7687
 本部署只有一个租户，不受影响。
 
 ### 枚举采样是什么
-
 探查引擎在拉完表/列元数据后，可以再对**每一列**跑一条
 `SELECT DISTINCT`，把列的实际取值样例抓下来。这叫枚举采样
 （`input_table_enums_enabled`）。
@@ -291,6 +290,48 @@ INPUT_TABLE_EXCLUDE_PATTERNS=["tmp%","fact_%","log_%"]
 > `tmp%,fact_%` 会在启动时报 `SettingsError`。
 
 ## 数据库探查：MySQL 与 ODPS 补丁
+
+### 数据集探查的白名单
+
+DATASET 阶段有两个来源：
+
+1. **物理表直通** —— 表名命中 `DATASET_DERIVED_FROM_TABLES_INCLUDE_PATTERNS`
+   就直接成为数据集；
+2. **SQL 模板解析** —— 从查询日志里挖高频 SQL。
+
+上游默认的白名单是 `("view%", "dataset%")`，只适合「表名本身就叫 view_/dataset_」
+的数仓。**MySQL 的日志层没有实现**（只支持 PostgreSQL 和 SQL 文件），所以白名单
+是 MySQL 唯一的来源 —— 用默认值的结果就是数据集为空。
+
+本部署的配置（见 `.env`）：
+
+```bash
+DATASET_DERIVED_FROM_TABLES_INCLUDE_PATTERNS=["%"]
+```
+
+`%` 放行所有表。库变大后可以收窄：
+
+```bash
+DATASET_DERIVED_FROM_TABLES_INCLUDE_PATTERNS=["table%","fact_%"]
+```
+
+> 这个配置是**全局**的，没有按数据源区分。当前只有一个 MySQL 数据源，所以无妨；
+> 接入第二个库时要注意它也会被影响。
+
+白名单匹配的是**不带 schema 的对象名**，所以表名必须是短名 —— MySQL 适配器因此
+与 PG 版保持一致：`table_name` 存短名，`table_fullname` 存 `database.table`。
+
+### 阶段状态与人工审核
+
+探查不是一把梭。阶段状态机是：
+
+```
+NOT_STARTED → RUNNING → REVIEWING → COMPLETED
+```
+
+产出候选后停在 `REVIEWING`，**要人工审核确认**（界面上逐行确认/跳过），
+确认后阶段才变成 `COMPLETED`，下一个阶段才允许启动。所以「数据集探查完了但
+下游还没跑」是正常的，不是失败。
 
 ### 上游的缺口
 
