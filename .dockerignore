@@ -6,6 +6,7 @@
 **/__pycache__
 **/.pytest_cache
 **/dist
+**/dist-embed
 **/.turbo
 data
 **/*.chat-setup
@@ -15,5 +16,3 @@ data
 **/*.db-wal
 **/.DS_Store
 **/.env
-packages/qwenpaw-data-context/frontend
-packages/qwenpaw-data-console/frontend
