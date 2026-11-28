@@ -210,6 +210,86 @@ endpoint, or keep using the existing one. Already in use: bolt://neo4j:7687
 
 本部署只有一个租户，不受影响。
 
+### 枚举采样是什么
+
+探查引擎在拉完表/列元数据后，可以再对**每一列**跑一条
+`SELECT DISTINCT`，把列的实际取值样例抓下来。这叫枚举采样
+（`input_table_enums_enabled`）。
+
+它不是可有可无的装饰 —— 样例值会进 LLM 的 prompt，影响两处产出：
+
+| 环节 | 用途 |
+| --- | --- |
+| `DIMENSION_CALIBER` / `METRIC_CALIBER` | 维度侧的 `value_example`（维度绑定带的样例值） |
+| `DIMENSION_MANAGE` / `METRIC_MANAGE` | 维度/指标字典的 `enums`（同义词与取值参考） |
+
+没有样例值，LLM 只能靠列名和类型猜这一列是什么；有了样例值，它能认出
+`status = 1/2/3` 到底是「待审/通过/驳回」还是别的什么。
+
+**默认关闭**（`False`），因为代价不低。
+
+### 在哪里开
+
+环境变量名就是字段名本身（`AlgoConfig` 没有 `env_prefix`）：
+
+```bash
+# .env
+INPUT_TABLE_ENUMS_ENABLED=true
+```
+
+加上后重建/重启 app 即可生效。
+
+相关的几个旋钮：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `INPUT_TABLE_ENUMS_ENABLED` | `false` | 总开关 |
+| `INPUT_TABLE_ENUMS_MAX_DISTINCT` | `101` | 单列 DISTINCT 上限。触到即认为「还有更多」，distinct 数记 `None` |
+| `INPUT_TABLE_ENUMS_WORKERS` | `8` | 并发度。每列一条 SQL，宽库是分钟级，不能省 |
+| `INPUT_TABLE_ENUMS_BUDGET_SECONDS` | `300` | 总预算。用尽即带着已探到的部分返回，不阻塞整体 |
+
+### 开销有多大
+
+在你的 MySQL 数据源（21 张表 / 220 列）实测：
+
+| | SQL 条数 | 耗时 |
+| --- | --- | --- |
+| 关闭 | 22 | 1.7s |
+| 开启 | 242 | **18.8s** |
+
+SQL 条数从 22 涨到 242（每列一条 DISTINCT），耗时约 11 倍。
+
+### 为什么建议 ODPS 关着
+
+ODPS 按**扫描量**计费。`SELECT DISTINCT` 是全表扫描，一张大表的每一列都要
+扫一遍——列越多、重复扫的次数越多，账单越难看。
+
+语义层的自动探查也是这么判的（`semantic_config/services/autoexplore/scope_filter.py`）：
+
+```python
+#: ODPS/BigQuery 真金白银扫描成本，默认 off）
+SAMPLING_OFF_TYPES = frozenset({"odps", "bigquery"})
+```
+
+BigQuery 同理（按扫描量计费）。
+
+PostgreSQL / SQLite / MySQL 是自建机器或固定成本数据库，开着的代价只是时间，
+通常值得。
+
+### 折中做法
+
+不想全开的话，可以先只探少数几张表 —— 探查引擎有表名排除模式：
+
+```bash
+# .env —— 注意是 JSON 数组，不是逗号分隔
+INPUT_TABLE_EXCLUDE_PATTERNS=["tmp%","fact_%","log_%"]
+```
+
+被排除的表不会被拉取，也就自然不会被采样。
+
+> pydantic-settings 解析 `tuple` 字段用的是 JSON 解析器，写成
+> `tmp%,fact_%` 会在启动时报 `SettingsError`。
+
 ## 数据库探查：MySQL 与 ODPS 补丁
 
 ### 上游的缺口
