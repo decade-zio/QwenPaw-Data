@@ -1,34 +1,50 @@
 #!/usr/bin/env python3
-"""Align the stored model configuration with the environment.
+"""Apply the environment's model configuration to the running deployment.
 
-The Context service treats its runtime model configuration as the authority
-and the environment as a seed. A deployment that later edits `.env` therefore
-keeps using the older values that were saved through the UI, which looks like
-the environment being ignored.
+Changing `LLM_MODEL` or `OPENAI_BASE_URL` in `.env` is not enough on its
+own. The stack resolves model settings in this order:
 
-This script copies the environment's model settings over the stored rows so
-the two agree again:
+1. the Host Provider record (`user_providers`) — the credential and endpoint,
+2. the Data Bridge selection (`cm_user_model_config` and friends) — which
+   model and which Provider it points at,
+3. the workspace embedding convention (`cm_workspace_embedding_space`) — the
+   vector space the workspace is bound to.
 
-    cm_user_model_config   per-user base URLs, model names and embedding size
-    user_active_models     the selected default/light model
-    user_provider_models   the extra-model override rows
+The environment only seeds the defaults. So this script performs the whole
+sequence the UI would otherwise do:
 
-It deliberately leaves `user_providers` alone: that table holds encrypted API
-keys, and this deployment keeps the key in the environment instead.
+* it stores the API key and base URL as the `openai` Provider, encrypted the
+  way the Host service does it,
+* it points both channels (LLM and embedding) at that Provider and at the
+  models named in the environment,
+* it adopts the workspace embedding convention when the workspace has none.
+
+The workspace embedding convention fixes the vector space of everything
+already stored in the graph. By default this script keeps an existing
+convention; `--override-space` replaces it, which is what a workspace
+administrator can do through the UI. Replacing it invalidates the stored
+vectors, so the index has to be rebuilt afterwards — run this script with
+`--rebuild` after the application has restarted.
 
 Usage:
 
     python deploy/sync_model_config.py --dry-run
     python deploy/sync_model_config.py
+    python deploy/sync_model_config.py --override-space --rebuild
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
+from typing import Any
+
+DEFAULT_PROVIDER = "openai"
 
 
 def control_plane_path() -> Path:
@@ -42,8 +58,9 @@ def control_plane_path() -> Path:
     return Path(raw if raw.startswith("/") else f"/{raw}")
 
 
-def desired() -> dict[str, object]:
+def desired() -> dict[str, Any]:
     """Read the model settings this deployment should use."""
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
     model = os.environ.get("LLM_MODEL", "").strip()
     embed_model = os.environ.get("EMBED_MODEL", "").strip()
@@ -52,6 +69,7 @@ def desired() -> dict[str, object]:
     missing = [
         name
         for name, value in (
+            ("OPENAI_API_KEY", api_key),
             ("OPENAI_BASE_URL", base_url),
             ("LLM_MODEL", model),
             ("EMBED_MODEL", embed_model),
@@ -61,6 +79,7 @@ def desired() -> dict[str, object]:
     if missing:
         raise SystemExit(f"missing environment values: {', '.join(missing)}")
     return {
+        "api_key": api_key,
         "base_url": base_url,
         "model": model,
         "embed_model": embed_model,
@@ -69,14 +88,42 @@ def desired() -> dict[str, object]:
     }
 
 
-def row_dict(cursor: sqlite3.Cursor, query: str, args: tuple = ()) -> list[dict]:
+def encrypt_api_key(plaintext: str) -> str:
+    """Encrypt a credential the way the Host service stores it."""
+    from qwenpaw_data.host.core.utils.secrets import encrypt_api_key as _encrypt
+
+    return _encrypt(plaintext)
+
+
+def rows(cursor: sqlite3.Cursor, query: str, args: tuple = ()) -> list[dict]:
     cursor.execute(query, args)
     return [dict(row) for row in cursor.fetchall()]
+
+
+def provider_row(cursor: sqlite3.Cursor, user_id: str) -> dict | None:
+    found = rows(
+        cursor,
+        "SELECT provider_id, base_url, substr(api_key_enc, 1, 16) AS key_head "
+        "FROM user_providers WHERE user_id = ? AND provider_id = ?",
+        (user_id, DEFAULT_PROVIDER),
+    )
+    return found[0] if found else None
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--override-space",
+        action="store_true",
+        help="Replace an existing workspace embedding convention",
+    )
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Rebuild the embedding index after replacing the convention "
+        "(the application must already be running with the new settings)",
+    )
     args = parser.parse_args()
 
     want = desired()
@@ -87,54 +134,105 @@ def main() -> int:
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     try:
-        users = [row["user_id"] for row in row_dict(
+        users = rows(
             connection.cursor(),
-            "SELECT user_id FROM cm_user_model_config",
-        )] or [
-            row["id"] for row in row_dict(
-                connection.cursor(),
-                "SELECT id FROM users WHERE status = 'active'",
-            )
-        ]
+            "SELECT id, tenant_id FROM users WHERE status = 'active' ORDER BY created_at",
+        )
         if not users:
-            raise SystemExit("no user found to configure")
+            raise SystemExit("no active user found to configure")
 
         print("target:")
-        for key, value in want.items():
-            print(f"  {key} = {value}")
-        print("users:", ", ".join(users))
+        for key in ("base_url", "model", "embed_model", "embed_base_url", "embed_dim"):
+            print(f"  {key} = {want[key]}")
+        print(f"  provider = {DEFAULT_PROVIDER}")
+        print("users:", ", ".join(user["id"] for user in users))
 
-        for user_id in users:
-            before = row_dict(
-                connection.cursor(),
-                "SELECT llm_base_url, llm_model, embed_base_url, embed_model, embed_dim "
-                "FROM cm_user_model_config WHERE user_id = ?",
-                (user_id,),
+        for user in users:
+            user_id, tenant_id = user["id"], user["tenant_id"]
+            print(f"\n[{user_id}]")
+            print("  user_providers:", provider_row(connection.cursor(), user_id) or "(none)")
+            print(
+                "  cm_user_model_config:",
+                rows(
+                    connection.cursor(),
+                    "SELECT llm_base_url, llm_model, embed_base_url, embed_model, embed_dim "
+                    "FROM cm_user_model_config WHERE tenant_id = ? AND user_id = ?",
+                    (tenant_id, user_id),
+                )
+                or "(none)",
             )
-            print(f"\n[{user_id}] cm_user_model_config before: {before or '(none)'}")
-            active = row_dict(
-                connection.cursor(),
-                "SELECT default_provider_id, default_model_id FROM user_active_models "
-                "WHERE user_id = ?",
-                (user_id,),
+            print(
+                "  user_active_models:",
+                rows(
+                    connection.cursor(),
+                    "SELECT default_model_id, light_model_id FROM user_active_models "
+                    "WHERE user_id = ?",
+                    (user_id,),
+                )
+                or "(none)",
             )
-            print(f"[{user_id}] user_active_models before: {active or '(none)'}")
-            models = row_dict(
-                connection.cursor(),
-                "SELECT provider_id, model_id FROM user_provider_models WHERE user_id = ?",
-                (user_id,),
+            print(
+                "  cm_model_provider_refs:",
+                rows(
+                    connection.cursor(),
+                    "SELECT channel, provider_id FROM cm_model_provider_refs "
+                    "WHERE tenant_id = ? AND user_id = ?",
+                    (tenant_id, user_id),
+                )
+                or "(none)",
             )
-            print(f"[{user_id}] user_provider_models before: {models or '(none)'}")
 
-            if args.dry_run:
-                continue
+            workspaces = rows(
+                connection.cursor(),
+                "SELECT id FROM workspaces WHERE tenant_id = ? AND status = 'active'",
+                (tenant_id,),
+            )
+            for workspace in workspaces:
+                workspace_id = workspace["id"]
+                current = rows(
+                    connection.cursor(),
+                    "SELECT embed_model, embed_base_url, embed_dim "
+                    "FROM cm_workspace_embedding_space "
+                    "WHERE tenant_id = ? AND workspace_id = ?",
+                    (tenant_id, workspace_id),
+                )
+                print(f"  embedding space [{workspace_id}]:", current or "(none)")
+                if current and current[0]["embed_model"] != want["embed_model"]:
+                    action = (
+                        "would be replaced"
+                        if args.override_space
+                        else "would be kept (use --override-space to replace)"
+                    )
+                    print(
+                        f"    {current[0]['embed_model']} {action} -> "
+                        f"{want['embed_model']}",
+                    )
 
-            tenant_id = connection.execute(
-                "SELECT tenant_id FROM users WHERE id = ?",
-                (user_id,),
-            ).fetchone()["tenant_id"]
+        if args.dry_run:
+            connection.rollback()
+            print("\nDry run: nothing was written.")
+            return 0
 
-            # cm_user_model_config is keyed by (tenant_id, user_id).
+        encrypted = encrypt_api_key(want["api_key"])
+        overridden: list[tuple[str, str]] = []
+        for user in users:
+            user_id, tenant_id = user["id"], user["tenant_id"]
+
+            # 1. The Host Provider credential and endpoint.
+            connection.execute(
+                """
+                INSERT INTO user_providers
+                    (user_id, provider_id, api_key_enc, base_url, updated_at)
+                VALUES (?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(user_id, provider_id) DO UPDATE SET
+                    api_key_enc = excluded.api_key_enc,
+                    base_url = excluded.base_url,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, DEFAULT_PROVIDER, encrypted, want["base_url"]),
+            )
+
+            # 2. The Data Bridge selection for both channels.
             updated = connection.execute(
                 """
                 UPDATE cm_user_model_config
@@ -175,16 +273,34 @@ def main() -> int:
                     ),
                 )
 
-            # user_active_models is keyed by user_id.
+            for channel in ("llm", "embedding"):
+                connection.execute(
+                    """
+                    INSERT INTO cm_model_provider_refs
+                        (tenant_id, user_id, channel, provider_id)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, user_id, channel) DO UPDATE SET
+                        provider_id = excluded.provider_id
+                    """,
+                    (tenant_id, user_id, channel, DEFAULT_PROVIDER),
+                )
+
+            # 3. The Host's active model selection.
             updated = connection.execute(
                 """
                 UPDATE user_active_models
-                SET default_provider_id = 'openai', default_model_id = ?,
-                    light_provider_id = 'openai', light_model_id = ?,
+                SET default_provider_id = ?, default_model_id = ?,
+                    light_provider_id = ?, light_model_id = ?,
                     updated_at = datetime('now')
                 WHERE user_id = ?
                 """,
-                (want["model"], want["model"], user_id),
+                (
+                    DEFAULT_PROVIDER,
+                    want["model"],
+                    DEFAULT_PROVIDER,
+                    want["model"],
+                    user_id,
+                ),
             )
             if updated.rowcount == 0:
                 connection.execute(
@@ -192,9 +308,15 @@ def main() -> int:
                     INSERT INTO user_active_models
                         (user_id, default_provider_id, default_model_id,
                          light_provider_id, light_model_id, updated_at)
-                    VALUES (?, 'openai', ?, 'openai', ?, datetime('now'))
+                    VALUES (?, ?, ?, ?, ?, datetime('now'))
                     """,
-                    (user_id, want["model"], want["model"]),
+                    (
+                        user_id,
+                        DEFAULT_PROVIDER,
+                        want["model"],
+                        DEFAULT_PROVIDER,
+                        want["model"],
+                    ),
                 )
 
             # user_provider_models carries model_id in its primary key, so the
@@ -209,35 +331,151 @@ def main() -> int:
                     (user_id, provider_id, model_id, source, name,
                      context_size, thinking_enabled, generate_kwargs_json,
                      updated_at)
-                VALUES (?, 'openai', ?, 'extra', ?, 1000000, NULL, '{}',
-                        datetime('now'))
+                VALUES (?, ?, ?, 'extra', ?, 1000000, NULL, '{}', datetime('now'))
                 """,
-                (user_id, want["model"], want["model"]),
+                (user_id, DEFAULT_PROVIDER, want["model"], want["model"]),
             )
-        if args.dry_run:
-            connection.rollback()
-            print("\nDry run: nothing was written.")
-            return 0
-        connection.commit()
 
-        print("\nafter:")
-        for user_id in users:
-            print("  cm_user_model_config:", row_dict(
+            # 4. The workspace embedding convention. It fixes the vector space
+            #    of everything already in the graph, so an existing one is
+            #    kept unless the caller asks for a replacement.
+            for workspace in rows(
                 connection.cursor(),
-                "SELECT llm_base_url, llm_model, embed_base_url, embed_model, embed_dim "
-                "FROM cm_user_model_config WHERE user_id = ?",
-                (user_id,),
-            ))
-            print("  user_active_models:", row_dict(
-                connection.cursor(),
-                "SELECT default_model_id, light_model_id FROM user_active_models "
-                "WHERE user_id = ?",
-                (user_id,),
-            ))
-        print("\nRestart the app so in-memory model clients pick up the change.")
+                "SELECT id FROM workspaces "
+                "WHERE tenant_id = ? AND status = 'active'",
+                (tenant_id,),
+            ):
+                workspace_id = workspace["id"]
+                existing = rows(
+                    connection.cursor(),
+                    "SELECT embed_model, embed_base_url, embed_dim "
+                    "FROM cm_workspace_embedding_space "
+                    "WHERE tenant_id = ? AND workspace_id = ?",
+                    (tenant_id, workspace_id),
+                )
+                if existing and not args.override_space:
+                    print(
+                        f"[{user_id}] workspace {workspace_id}: embedding convention "
+                        f"kept at {existing[0]['embed_model']}",
+                    )
+                    continue
+                if existing:
+                    connection.execute(
+                        """
+                        UPDATE cm_workspace_embedding_space
+                        SET embed_model = ?, embed_base_url = ?, embed_dim = ?
+                        WHERE tenant_id = ? AND workspace_id = ?
+                        """,
+                        (
+                            want["embed_model"],
+                            want["embed_base_url"],
+                            want["embed_dim"],
+                            tenant_id,
+                            workspace_id,
+                        ),
+                    )
+                    print(
+                        f"[{user_id}] workspace {workspace_id}: embedding convention "
+                        f"replaced {existing[0]['embed_model']} -> {want['embed_model']}",
+                    )
+                    key = (tenant_id, workspace_id)
+                    if key not in overridden:
+                        overridden.append(key)
+                    continue
+                connection.execute(
+                    """
+                    INSERT INTO cm_workspace_embedding_space
+                        (tenant_id, workspace_id, embed_model, embed_base_url, embed_dim)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tenant_id,
+                        workspace_id,
+                        want["embed_model"],
+                        want["embed_base_url"],
+                        want["embed_dim"],
+                    ),
+                )
+                print(
+                    f"[{user_id}] workspace {workspace_id}: embedding convention "
+                    f"adopted {want['embed_model']}",
+                )
+
+        connection.commit()
+        print("\nApplied. Restart the app so in-memory clients pick up the change.")
+
+        if overridden:
+            print(
+                "\nThe embedding convention changed for "
+                + ", ".join(workspace_id for _, workspace_id in overridden)
+                + ". The stored vectors no longer match it.",
+            )
+            if args.rebuild:
+                print("Starting the embedding index rebuild...")
+                if rebuild_embeddings(overridden):
+                    print("Rebuild finished.")
+                else:
+                    print(
+                        "Rebuild did not finish; check "
+                        "/api/system/model-config/embedding/jobs/latest",
+                    )
+            else:
+                print(
+                    "Run this script again with --rebuild after restarting the "
+                    "application, or rebuild through the UI.",
+                )
         return 0
     finally:
         connection.close()
+
+
+def rebuild_embeddings(workspaces: list[tuple[str, str]]) -> bool:
+    """Re-embed the stored vectors for the given workspaces.
+
+    The rebuild worker reads the embedding model from the in-process model
+    store, so the application must already be running with the new settings.
+    """
+    from context_manager.embedding_rebuild import (
+        get_rebuild_store,
+        start_rebuild,
+    )
+    from neo4j import GraphDatabase
+
+    endpoint = os.environ.get("NEO4J_URI", "").strip()
+    if not endpoint:
+        print("NEO4J_URI is not configured", file=sys.stderr)
+        return False
+
+    secret = json.loads(os.environ.get("NEO4J_SECRET", "{}"))
+    with GraphDatabase.driver(
+        endpoint,
+        auth=(secret.get("user"), secret.get("password")),
+    ) as driver:
+        store = get_rebuild_store()
+        try:
+            job = store.create_job(
+                config_snapshot={
+                    "model": os.environ.get("EMBED_MODEL", ""),
+                    "base_url": os.environ.get("EMBED_OPENAI_BASE_URL")
+                    or os.environ.get("OPENAI_BASE_URL", ""),
+                    "dim": int(os.environ.get("EMBED_DIM", "1024")),
+                },
+            )
+        except RuntimeError as exc:
+            print(f"a rebuild is already active: {exc}", file=sys.stderr)
+            return False
+        start_rebuild(driver, job.job_id)
+        deadline = time.monotonic() + 1800
+        while time.monotonic() < deadline:
+            current = store.get_job(job.job_id)
+            if current is not None and current.status in {"success", "failed"}:
+                if current.status == "failed":
+                    print(f"rebuild failed: {current.error}", file=sys.stderr)
+                    return False
+                return True
+            time.sleep(5)
+    print("rebuild timed out", file=sys.stderr)
+    return False
 
 
 if __name__ == "__main__":
