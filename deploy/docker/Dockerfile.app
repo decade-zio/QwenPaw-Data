@@ -99,6 +99,7 @@ COPY deploy/docker/entrypoint.sh /usr/local/bin/qwenpaw-app
 COPY deploy/workspace_provisioner.py /usr/local/bin/qwenpaw-provisioner.py
 COPY deploy/bootstrap_tenant.py /usr/local/bin/qwenpaw-bootstrap.py
 COPY deploy/cleanup_tenant.py /usr/local/bin/qwenpaw-cleanup.py
+COPY deploy/graph_instances.py /usr/local/bin/graph_instances.py
 COPY deploy/sync_model_config.py /usr/local/bin/qwenpaw-sync-models.py
 RUN chmod +x /usr/local/bin/qwenpaw-app \
     && mkdir -p /data/qwenpaw-data/workspaces/.secrets

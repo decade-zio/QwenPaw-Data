@@ -243,14 +243,44 @@ volumes:
 
 ### 清理
 
-删除工作空间时，对应的实例容器和卷要一并删：
+`qwenpaw-cleanup.py` 会连同图实例一起清理：控制面的行、Neo4j 容器和它的两个卷。
 
 ```bash
-docker rm -f dataaxon-ws-<workspace_id>
-docker volume rm dataaxon-ws-<workspace_id>-data dataaxon-ws-<workspace_id>-logs
+# 先看会删什么
+docker exec qwenpaw-data-app python /usr/local/bin/qwenpaw-cleanup.py \
+  --workspace-id <id> --dry-run
+
+# 实际删除
+docker exec qwenpaw-data-app python /usr/local/bin/qwenpaw-cleanup.py \
+  --workspace-id <id>
 ```
 
-`qwenpaw-cleanup.py` 只删控制面的行，不碰容器。
+输出长这样：
+
+```
+workspace 2375ae7b15e045a9  CleanupTest
+  endpoint: bolt://dataaxon-ws-2375ae7b15e045a9:7687
+
+Removed workspace '2375ae7b15e045a9' (0 dependent rows).
+
+Graph instance:
+  2375ae7b15e045a9: removed container dataaxon-ws-2375ae7b15e045a9
+             removed volume dataaxon-ws-2375ae7b15e045a9-data
+             removed volume dataaxon-ws-2375ae7b15e045a9-logs
+```
+
+共享实例（compose 管理的那个 `neo4j`）**不会被误删** —— 脚本按 endpoint 识别它：
+
+```
+e6df56c11361401f: uses the shared instance, nothing to remove
+```
+
+删除租户时同样会清理它名下所有工作空间的实例：
+
+```bash
+docker exec qwenpaw-data-app python /usr/local/bin/qwenpaw-cleanup.py \
+  --tenant-name "admin" --keep "Default Tenant" --dry-run
+```
 
 ### 需要多个工作空间时
 

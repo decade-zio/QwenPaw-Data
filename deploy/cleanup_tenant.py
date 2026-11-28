@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Remove a tenant or a workspace from the control-plane database.
+"""Remove a tenant or a workspace from the control plane and its graph store.
 
 The published Auth service exposes an archive endpoint for workspaces, but
 the tenant endpoint is a stub in the open-source distribution: it always
@@ -9,6 +9,11 @@ archived workspace also stays in the control plane forever.
 This script performs the cleanup directly against the control-plane
 database, in dependency order. It refuses to remove the last remaining
 tenant, so a deployment can never end up without one.
+
+A workspace that owns its own graph store keeps it in a dedicated Neo4j
+container with a matching pair of Docker volumes. The script removes those
+too, so removing a workspace does not leave a container running. The
+deployment's shared instance is recognised by its endpoint and left alone.
 
 Usage:
 
@@ -25,6 +30,9 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# The graph-instance helper lives next to this script.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Rows that reference a tenant or its users, ordered child first.
 TENANT_CHILD_TABLES = (
@@ -93,6 +101,26 @@ def _delete_by(
     return cursor.rowcount
 
 
+def _report_instances(
+    workspace_ids: list[str],
+    endpoints: dict[str, str],
+    *,
+    dry_run: bool,
+) -> None:
+    """Remove the graph instances of the given workspaces."""
+    try:
+        from graph_instances import remove_instances
+    except ImportError:
+        # The helper lives next to this script; when it is missing the
+        # control-plane cleanup still succeeds, only the container stays.
+        print(
+            "  graph_instances.py not found; the graph container was left running",
+            file=sys.stderr,
+        )
+        return
+    remove_instances(workspace_ids, endpoints=endpoints, dry_run=dry_run)
+
+
 def remove_workspace(
     connection: sqlite3.Connection,
     workspace_id: str,
@@ -100,7 +128,7 @@ def remove_workspace(
 ) -> int:
     """Remove one workspace and the rows that reference it."""
     workspace = connection.execute(
-        "SELECT id, tenant_id, name FROM workspaces WHERE id = ?",
+        "SELECT id, tenant_id, name, endpoint_ref FROM workspaces WHERE id = ?",
         (workspace_id,),
     ).fetchone()
     if not workspace:
@@ -108,8 +136,11 @@ def remove_workspace(
         return 1
 
     print(f"workspace {workspace['id']}  {workspace['name']}")
+    endpoint = str(workspace["endpoint_ref"] or "")
     if dry_run:
+        print(f"  endpoint: {endpoint or '(none)'}")
         print("\nDry run: nothing was deleted.")
+        _report_instances([workspace_id], {workspace_id: endpoint}, dry_run=True)
         return 0
 
     deleted = 0
@@ -129,6 +160,11 @@ def remove_workspace(
         return 1
     connection.commit()
     print(f"\nRemoved workspace {workspace_id!r} ({deleted} dependent rows).")
+
+    # The graph instance outlives the row: a Workspace that owns its own
+    # Neo4j keeps that container and its volumes.
+    print("\nGraph instance:")
+    _report_instances([workspace_id], {workspace_id: endpoint}, dry_run=False)
     return 0
 
 
@@ -172,7 +208,7 @@ def remove_tenant(
         return 1
 
     workspaces = connection.execute(
-        "SELECT id, name FROM workspaces WHERE tenant_id = ?",
+        "SELECT id, name, endpoint_ref FROM workspaces WHERE tenant_id = ?",
         (tenant_id,),
     ).fetchall()
     users = connection.execute(
@@ -182,16 +218,31 @@ def remove_tenant(
 
     print(f"tenant    {tenant_id}  {tenant_name}")
     for workspace in workspaces:
-        print(f"  workspace {workspace['id']}  {workspace['name']}")
+        print(
+            f"  workspace {workspace['id']}  {workspace['name']}"
+            f"  endpoint={workspace['endpoint_ref'] or '(none)'}"
+        )
     for user in users:
         print(f"  user      {user['id']}  {user['username']}")
 
     if dry_run:
         print("\nDry run: nothing was deleted.")
+        _report_instances(
+            [workspace["id"] for workspace in workspaces],
+            {
+                workspace["id"]: str(workspace["endpoint_ref"] or "")
+                for workspace in workspaces
+            },
+            dry_run=True,
+        )
         return 0
 
     user_ids = [user["id"] for user in users]
     workspace_ids = [workspace["id"] for workspace in workspaces]
+    endpoints = {
+        workspace["id"]: str(workspace["endpoint_ref"] or "")
+        for workspace in workspaces
+    }
     deleted = 0
     for table, column in TENANT_CHILD_TABLES:
         if column == "user_id":
@@ -218,6 +269,10 @@ def remove_tenant(
         return 1
     connection.commit()
     print(f"\nRemoved tenant {tenant_name!r} ({deleted} dependent rows).")
+
+    # The graph instances outlive the rows.
+    print("\nGraph instances:")
+    _report_instances(workspace_ids, endpoints, dry_run=False)
     return 0
 
 
