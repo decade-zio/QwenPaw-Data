@@ -11,7 +11,8 @@ against a running Auth service:
    ready, so no per-workspace container has to be provisioned.
 
 It is idempotent: re-running it reports the existing state instead of
-creating a second tenant.
+creating a second tenant. A tenant whose workspace went missing is
+repaired rather than reported as a failure.
 
 Usage, from the repository root:
 
@@ -82,7 +83,7 @@ class AuthClient:
         raw = response.headers.get("Set-Cookie", "")
         for part in raw.split(";"):
             name, _, value = part.strip().partition("=")
-            if name == "qwenpaw_data_platform_access":
+            if name in ("qwenpaw_data_platform_access", "qwenpaw_data_access"):
                 self.cookie = f"{name}={value}"
 
     @staticmethod
@@ -240,6 +241,40 @@ def main() -> int:
             "instance_version": "neo4j",
         },
     )
+    if status == 409 and body.get("detail") == "Workspace missing":
+        # The tenant survived but its default workspace did not (it was
+        # deleted, or the tenant was created by other means). Recreate it
+        # rather than reporting a failure: the point of this script is that
+        # the deployment ends up with a working tenant.
+        print("Tenant has no workspace; recreating it.")
+        tenant_client = AuthClient(args.auth_url)
+        status, body = tenant_client.request(
+            "POST",
+            "/api/auth/login",
+            {"username": tenant_username, "password": tenant_password},
+        )
+        if status != 200:
+            print(f"Tenant login failed: {body}", file=sys.stderr)
+            return 1
+        status, body = tenant_client.request(
+            "POST",
+            "/api/workspaces",
+            {"name": workspace_name},
+        )
+        if status != 201:
+            print(f"Workspace creation failed ({status}): {body}", file=sys.stderr)
+            return 1
+        workspace_id = body["workspace"]["id"]
+        print(f"Workspace recreated: {workspace_name} ({workspace_id})")
+        status, body = client.request(
+            "POST",
+            f"/api/platform/tenants/{tenant_id}/resume",
+            {
+                "endpoint_ref": args.neo4j_uri,
+                "secret_ref": "env://NEO4J_SECRET",
+                "instance_version": "neo4j",
+            },
+        )
     if status == 200:
         print(f"Tenant activated: {body.get('onboarding_state')}")
     elif status == 400:

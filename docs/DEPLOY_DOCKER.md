@@ -120,14 +120,34 @@ docker exec qwenpaw-data-app python /usr/local/bin/qwenpaw-sync-models.py
 docker compose restart app
 ```
 
-脚本会为本空间**所有 active 用户**写入：
+脚本会为**所有租户的所有 active 用户**写入：
 
 1. `user_providers`——`openai` Provider 的凭据（按 Host 用的方式加密）和端点；
 2. `cm_user_model_config`——两个通道选用的模型；
 3. `cm_model_provider_refs`——两个通道指向哪个 Provider；
-4. `user_active_models` / `user_provider_models`——Host 侧的活动模型。
+4. `user_active_models` / `user_provider_models`——Host 侧的活动模型；
+5. `cm_workspace_embedding_space`——**每个工作空间一行**的向量空间约定（缺失时采纳）。
 
 脚本**不会**动已存在的向量空间约定，原因见下一节。
+
+### 新建租户后配置模型
+
+模型配置是**按用户**存的（`cm_user_model_config` 的主键是
+`(tenant_id, user_id)`），所以新租户的用户**默认没有任何模型配置**，前端的
+Data Bridge 会提示「尚未完成模型配置」，Agent 也无法回答。
+
+界面上的做法：租户管理员登录 → 模型设置 → 填凭据和模型 → 保存。
+
+脚本的做法（一次覆盖所有租户）：
+
+```bash
+docker exec qwenpaw-data-app python /usr/local/bin/qwenpaw-sync-models.py --dry-run
+docker exec qwenpaw-data-app python /usr/local/bin/qwenpaw-sync-models.py
+docker compose restart app
+```
+
+新租户的用户会得到和 `.env` 一样的配置。脚本会为新工作空间采纳向量空间
+约定（每个工作空间一行，各自独立）。
 
 ### 向量空间约定
 
