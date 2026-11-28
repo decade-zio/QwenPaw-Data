@@ -210,6 +210,96 @@ endpoint, or keep using the existing one. Already in use: bolt://neo4j:7687
 
 本部署只有一个租户，不受影响。
 
+## 数据库探查：MySQL 与 ODPS 补丁
+
+### 上游的缺口
+
+探查引擎（profiling）按 `datasource_type` 分派自己的元数据层，但发布版只带了
+PostgreSQL、SQLite、BigQuery 三种适配器。MySQL 和 ODPS 在**其它每一层**都是
+支持的（SQL 执行器走 `pymysql_direct` / `odps_akless`，图谱适配器、语义层
+自动探查、SQL 方言解析都有），唯独探查引擎的表层没有。
+
+结果就是给 MySQL 数据源点「探查」时直接失败：
+
+```
+KeyError: 'mysql'
+```
+
+出处是 `profiling/algo/inputs/table_input_base.py` 的分派入口——未注册的类型
+直接抛 `KeyError`，不降级。
+
+### 补丁内容
+
+`patches/` 下的四个文件在镜像构建时（`pip install` 之后）装进已安装的包：
+
+| 文件 | 作用 |
+| --- | --- |
+| `profiling_mysql_table_input.py` | MySQL 表层适配器 |
+| `profiling_odps_table_input.py` | ODPS 表层适配器 |
+| `profiling_mysql_odps_executors.py` | 两个方言的自建 SQL 执行器 |
+| `install_profiling_adapters.py` | 安装并注册，失败则**中断构建** |
+
+为什么还要执行器：包内有一道结构守卫，要求每个被认领的方言键都有对应的自建
+执行器：
+
+```python
+_unbacked = {
+    key
+    for impl in (*_SqlTableInput.__subclasses__(), *QueryLogInput._registry.values())
+    ...
+}
+if _unbacked:
+    raise ImportError(f"方言键缺自建执行器: {sorted(_unbacked)}")
+```
+
+在线部署走的是**注入路径**（`profiling.sql_executor:execute_read`），本来就
+支持这两个方言；执行器是为独立部署和这道守卫准备的。
+
+### 两个适配器的要点
+
+**MySQL**：没有 schema 层，database 就是最接近的对应物，因此表名按两段形态
+产出（`database.table`）。元数据走 `information_schema`，主键要单独查
+`information_schema.key_column_usage`。标识符用反引号。
+
+**ODPS**：没有 `information_schema`，表清单走 `SHOW TABLES IN <project>`，
+列清单走 `DESC <table>`。没有主键、没有外键——分区列才是等价物。project 是
+最接近 schema 的对应物，表名按 `project.table` 产出，与语义层自动探查的拼装
+口径一致。
+
+两者都**不做分区裁剪**（枚举探查走全表），也**不按表名后缀归并分区表**——
+归并出的基表名在库里并不存在。
+
+> ODPS 的查询按扫描量计费。枚举采样建议关掉：
+> `input_table_enums_enabled=false`。
+
+### 验证
+
+```bash
+# 已注册的方言
+docker exec qwenpaw-data-app python -c "
+from profiling.algo.inputs.table_input_base import TableInput
+from profiling.algo.sql import SqlExecutor
+print(sorted(TableInput._registry))
+print(sorted(SqlExecutor._registry))"
+```
+
+实测 MySQL 探查（BIZ_DOMAIN 阶段）：
+
+```
+{'task_id': 'PROBE_20261128183100_14A4', 'stage': 'BIZ_DOMAIN',
+ 'status': 'SUCCESS', 'progress': 100, 'message': '业务域探查完成'}
+```
+
+产出了 5 个业务域（`semantic_data_catalog`、`identity_and_access`、
+`conversation_and_agent`、`data_ingestion_and_sync`、`platform_operations`），
+带中文描述。
+
+### 升级时会怎样
+
+补丁是针对已发布包的**文件级替换**。升级 `PACKAGE_VERSION` 后若上游改了包
+结构，`install_profiling_adapters.py` 会在构建时报错（找不到标记字符串），
+而不是让运行时悄悄失效。届时需要按新的包结构更新补丁。
+
 ## 运维脚本
 
 镜像里带了四个脚本，都在 `/usr/local/bin/`：
@@ -355,6 +445,30 @@ docker compose logs app | grep provisioner
 共享 Neo4j 不可达（`NEO4J_URI` 配错）或 `NEO4J_SECRET` 的密码与 Neo4j 实际
 密码不一致。修好后把 `instance_status` 重置为 `queued`，provisioner 会重新
 领取。
+
+**探查报 `KeyError: 'mysql'`（或 `'odps'`）**
+探查引擎缺该方言的表层适配器。镜像已带 MySQL 与 ODPS 的补丁，重新构建即可：
+
+```bash
+docker compose build app && docker compose up -d app
+```
+
+补丁说明见「数据库探查：MySQL 与 ODPS 补丁」一节。
+
+**探查路由返回 404**
+`{stage}` 路径段用**短横线**形式，不是大写下划线：
+
+| 阶段 | 路径段 |
+| --- | --- |
+| 业务域 | `biz-domain` |
+| 数据集 | `dataset` |
+| 数据集字段 | `dataset-fields` |
+| 维度口径 | `dimension-caliber` |
+| 维度字典 | `dimension-manage` |
+| 指标口径 | `metric-caliber` |
+| 指标字典 | `metric-manage` |
+
+即 `POST /cm-api/semantic-config/probe/<datasource_id>/biz-domain/start`。
 
 **Agent 提示找不到分析库**
 `local` 后端需要 pandas/numpy/matplotlib/openpyxl，镜像里已装好。若自行改过

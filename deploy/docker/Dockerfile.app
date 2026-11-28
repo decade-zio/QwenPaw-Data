@@ -85,6 +85,20 @@ COPY deploy/sync_model_config.py /usr/local/bin/qwenpaw-sync-models.py
 RUN chmod +x /usr/local/bin/qwenpaw-app \
     && mkdir -p /data/qwenpaw-data/workspaces/.secrets
 
+# The released profiling package ships table-layer adapters for PostgreSQL,
+# SQLite and BigQuery only. MySQL and ODPS work everywhere else in the
+# stack, but the profiling engine dispatches its metadata layer by
+# datasource type and raises KeyError for anything it does not know.
+#
+# This installs the two missing adapters and their SQL executors into the
+# installed package. The script fails the build if the registration does
+# not take, so a wheel upgrade that changes the package layout breaks the
+# build instead of the runtime.
+COPY patches/ /opt/qwenpaw-data/patches/
+RUN set -eux; \
+    cd /opt/qwenpaw-data/patches; \
+    python install_profiling_adapters.py
+
 ENV QWENPAW_DATA_HOME=/data/qwenpaw-data \
     QWENPAW_DATA_CONSOLE_PORT=8767 \
     QWENPAW_DATA_AUTH_PORT=8088 \
