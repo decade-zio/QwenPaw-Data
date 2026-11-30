@@ -75,6 +75,11 @@ _COLUMN_COMMENT_COLUMNS: tuple[str, ...] = ("column_comment", "comment", "descri
 
 #: 空名判定：``astype(str)`` 会把缺失值变成这些字面量，它们都不是表名。
 _BLANK_NAMES = frozenset({"", "nan", "none", "<na>", "nat", "null"})
+# ``DESC`` 失败常常不是表不存在：PyODPS 的实例轮询会碰上瞬时网络/限流错误，
+# 而 ``SqlExecutionError`` 只透传它认得的驱动异常，日志里只剩一句
+# ``Relational SQL execution failed``。多试一轮，元数据查询本身不扫数据。
+_FETCH_ATTEMPTS = 2
+_RETRY_PAUSE_SECONDS = 0.5
 
 #: ``SHOW TABLES IN <project>``：原样取行，别名与过滤在 pandas 里做。
 _SQL_TABLES = """
@@ -154,6 +159,25 @@ def _names_of(frame: pd.DataFrame, column: object) -> pd.Series:
     ``NaN``，直接 ``astype(str)`` 得不到 ``"nan"`` 那种可判定的字面量。
     """
     return frame[column].fillna("").astype(str).str.strip()
+
+
+def _describe(error: BaseException) -> str:
+    """把异常链拼成一行：``RuntimeError: ... <- ValueError: ODPS-0130131: ...``。
+
+    ``SqlExecutionError.from_driver`` 只在认出驱动异常时才把驱动文本拼进
+    消息，否则消息就只剩 ``Relational SQL execution failed``；这里自己顺着
+    ``__cause__`` / ``__context__`` 走一遍，日志里才看得到真实原因。
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(parts) < 5:
+        seen.add(id(current))
+        text = " ".join(str(current).split())
+        label = type(current).__name__
+        parts.append(f"{label}: {text}" if text else label)
+        current = current.__cause__ or current.__context__
+    return " <- ".join(parts)
 
 
 def _bare_name(value: str) -> str:
@@ -268,6 +292,52 @@ def shape_columns(frame: pd.DataFrame | None) -> pd.DataFrame:
     return out[list(_COLUMN_CONTRACT)].reset_index(drop=True)
 
 
+def _column_reference(source, name: str) -> str:
+    """跨 project/schema 的表引用（带前缀的那个两段名）。"""
+    prefix = source._prefixes.get(name)
+    if not prefix:
+        return source.quote_ident(name)
+    return source._qualified_reference(prefix, name)
+
+
+def _column_statements(
+    source,
+    name: str,
+    statement: str,
+) -> tuple[str, ...]:
+    """``DESC`` 的候选语句：裸名优先，带前缀的按 project/schema 再试一次。"""
+    prefix = source._prefixes.get(name)
+    if not prefix:
+        return (statement,)
+    return (statement, source._qualified_columns_sql(prefix, name))
+
+
+def _prefixes_of(
+    frame: pd.DataFrame | None,
+    tables: pd.DataFrame,
+) -> dict[str, str]:
+    """记录「带前缀的名字」：裸表名 → 前缀。
+
+    ``SHOW TABLES`` 的 ``<前缀>:<表名>`` 里，前缀有时真是 project（跨项目
+    引用）。``DESC`` 只用裸名会得到 ``Table not found``，那时按
+    ``<前缀>.<表名>`` 再试一次。
+    """
+    prefixes: dict[str, str] = {}
+    if frame is None or len(frame) == 0 or tables.empty:
+        return prefixes
+    known = set(tables["table_name"].astype(str))
+    for column in frame.columns:
+        for value in frame[column].fillna("").astype(str):
+            if ":" not in value:
+                continue
+            prefix, _, name = value.rpartition(":")
+            prefix = prefix.strip()
+            name = name.strip()
+            if prefix and name in known:
+                prefixes.setdefault(name, prefix)
+    return prefixes
+
+
 class OdpsSourceTableInput(SqlTableInput):
     """ODPS (MaxCompute) 物理表。
 
@@ -281,6 +351,7 @@ class OdpsSourceTableInput(SqlTableInput):
     def __init__(self, config) -> None:
         super().__init__(config)
         self._table_references: dict[str, str] = {}
+        self._prefixes: dict[str, str] = {}
 
     def _project(self) -> str:
         """取 ODPS project 名。
@@ -301,8 +372,9 @@ class OdpsSourceTableInput(SqlTableInput):
 
     async def fetch_table_meta(self) -> pd.DataFrame:
         project = self._project()
+        raw = await self.sql(self.sql_tables())
         frame = shape_tables(
-            await self.sql(self.sql_tables()),
+            raw,
             project=project,
             system_table_prefix=ODPS_SYSTEM_TABLE_PREFIX,
             exclude_patterns=tuple(self.config.input_table_exclude_patterns),
@@ -318,6 +390,7 @@ class OdpsSourceTableInput(SqlTableInput):
             str(row.table_name): self.quote_ident(str(row.table_name))
             for row in frame.itertuples(index=False)
         }
+        self._prefixes = _prefixes_of(raw, frame)
         return frame
 
     async def fetch_column_meta(
@@ -343,9 +416,43 @@ class OdpsSourceTableInput(SqlTableInput):
         async def one(name: str) -> tuple[str, pd.DataFrame]:
             async with sem:
                 try:
-                    raw = await self.sql(self.sql_columns(name))
-                except Exception as exc:  # noqa: BLE001 —— 单表失败只影响该表
+                    statement = self.sql_columns(name)
+                except Exception as exc:  # noqa: BLE001 —— 名字不成立，不发 SQL
                     logger.warning("ODPS 列结构拉取失败 %s: %s", name, exc)
+                    return name, empty_column_meta()
+                candidates = _column_statements(self, name, statement)
+                raw: pd.DataFrame | None = None
+                failures: list[tuple[str, BaseException]] = []
+                for attempt in range(_FETCH_ATTEMPTS):
+                    if attempt:
+                        await asyncio.sleep(_RETRY_PAUSE_SECONDS)
+                    for candidate in candidates:
+                        try:
+                            raw = await self.sql(candidate)
+                        except Exception as exc:  # noqa: BLE001
+                            failures.append((candidate, exc))
+                            continue
+                        if len(candidates) > 1 and candidate != statement:
+                            # 前缀真是 project/schema：后续查询也得带上去，
+                            # 否则分区裁剪、抽样仍然找不到表。
+                            self._table_references[name] = _column_reference(
+                                self, name
+                            )
+                        break
+                    if raw is not None:
+                        break
+                if raw is None:
+                    # ``SqlExecutionError`` 只透传它认得的驱动异常，ODPS 上
+                    # 常常只剩一句 ``Relational SQL execution failed``：
+                    # 把语句和异常链一并打出来，否则下一次还是查不出原因。
+                    logger.warning(
+                        "ODPS 列结构拉取失败 %s（尝试 %d 次）: %s",
+                        name,
+                        len(failures),
+                        "；".join(
+                            f"{sql} -> {_describe(exc)}" for sql, exc in failures
+                        ),
+                    )
                     return name, empty_column_meta()
                 frame = shape_columns(raw)
                 if frame.empty:
@@ -355,7 +462,17 @@ class OdpsSourceTableInput(SqlTableInput):
                 return name, frame
 
         pairs = await asyncio.gather(*(one(n) for n in requested))
-        return {name: frame for name, frame in pairs if len(frame)}
+        frames = {name: frame for name, frame in pairs if len(frame)}
+        missing = [name for name in requested if name not in frames]
+        if missing:
+            # 静默丢表会让 DATASET_FIELDS 只报一句「物理表缺少列元数据」，
+            # 看不出是表结构没拉到。这里先点名，探查日志里能对上。
+            logger.warning(
+                'ODPS 这 %d 张表列结构不可用，后续探查会跳过它们: %s',
+                len(missing),
+                ', '.join(missing[:10]) + (' …' if len(missing) > 10 else ''),
+            )
+        return frames
 
     def sql_tables(self) -> str:
         """表清单只取 ``SHOW TABLES IN <project>`` 的原始行。
@@ -364,7 +481,7 @@ class OdpsSourceTableInput(SqlTableInput):
         准入层的 sqlglot 解析会直接失败。别名与过滤改在 :func:`shape_tables`
         里做，语义与原来的 ``WHERE`` / ``ORDER BY`` 等价。
         """
-        return _SQL_TABLES.format(project=self.quote_ident(self._project()))
+        return _SQL_TABLES.format(project=self.quote_ident(self._project())).strip()
 
     def sql_columns(self, table_name: str) -> str:
         """``DESC <table>``。ODPS 的 ``DESC`` 不接受带 project 的两段名，
@@ -375,7 +492,20 @@ class OdpsSourceTableInput(SqlTableInput):
             # 空名字下发会得到 ``DESC ``` ``，服务端只回一句
             # 「empty identifier is not allowed」，看不出是哪一步错的。
             raise ValueError("ODPS 列结构需要表名，收到空名字")
-        return _SQL_COLUMNS.format(table_literal=self.quote_ident(bare))
+        return _SQL_COLUMNS.format(table_literal=self.quote_ident(bare)).strip()
+
+    def _qualified_columns_sql(self, prefix: str, table_name: str) -> str:
+        """``DESC `<prefix>`.`<table>` ``：给「前缀其实是 project」兜底用。
+
+        只在裸名 ``DESC`` 失败之后才发，代价是每张失败表多一条元数据查询。
+        """
+        return _SQL_COLUMNS.format(
+            table_literal=self._qualified_reference(prefix, table_name)
+        ).strip()
+
+    def _qualified_reference(self, prefix: str, table_name: str) -> str:
+        """``<prefix>.<table>``：跨 project/schema 引用时用的表名。"""
+        return f"{self.quote_ident(prefix)}.{self.quote_ident(table_name)}"
 
     def sql_distinct(
         self,

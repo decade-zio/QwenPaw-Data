@@ -419,6 +419,24 @@ def verify_odps_adapter() -> bool:
             file=sys.stderr,
         )
         return False
+    # A single failing DESC used to drop a table without a trace: the
+    # service reduces driver errors to Relational SQL execution failed.
+    for attribute in ("_FETCH_ATTEMPTS", "_describe", "_column_statements"):
+        if not hasattr(table_input_odps, attribute):
+            print(
+                f"ERROR: the ODPS adapter lost its {attribute} helper",
+                file=sys.stderr,
+            )
+            return False
+    if table_input_odps._FETCH_ATTEMPTS < 2:
+        print("ERROR: the ODPS adapter no longer retries DESC", file=sys.stderr)
+        return False
+    if not hasattr(table_input_odps.OdpsSourceTableInput, "_qualified_columns_sql"):
+        print(
+            "ERROR: the ODPS adapter lost its project-qualified DESC fallback",
+            file=sys.stderr,
+        )
+        return False
     shaped = table_input_odps.shape_tables(
         pd.DataFrame(
             [

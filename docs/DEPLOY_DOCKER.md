@@ -541,6 +541,19 @@ ODPS 之前就被拒了（`SqlAdmissionError: SQL could not be parsed`）。旧�
 排除模式也改成匹配裸表名——否则 `DESC` 会把整串当表名，服务端回
 `Table not found`，一趟探查又是 0 表 0 候选。
 
+**`DESC` 失败不等于表不存在**：`SqlQueryService.execute()` 用
+`SqlExecutionError.from_driver()` 包装驱动异常，而它只把认得的驱动异常（psycopg
+/ pymysql / sqlite3 / `odps.errors.ODPSError` / BigQuery / duckdb）的文本拼进
+消息，其余一律只剩一句 `Relational SQL execution failed`。PyODPS 的实例轮询
+会碰上瞬时网络与限流错误，所以单表单次失败很常见。适配器因此：把语句与整条
+异常链（`__cause__` / `__context__`）打进 warning；同一条 `DESC` 多试一轮
+（`_FETCH_ATTEMPTS = 2`，间隔 0.5s，元数据查询不扫数据）；带前缀的表再按
+`` `<前缀>`.`<表>` `` 试一次——前缀可能就是 project / schema；成功后把该表
+的引用一并换成两段名，否则后续的抽样与分区裁剪还是会找不到表。仍然失败的
+表会在枚举探查开始前集中点名（「ODPS 这 N 张表列结构不可用，后续探查会跳过
+它们」），而不是等到 `DATASET_FIELDS` 阶段才以
+`物理表缺少列元数据: <project>.<table>` 整批失败。
+
 两者都**不按表名后缀归并分区表**——归并出的基表名在库里并不存在。
 
 枚举采样（`input_table_enums_enabled`）在 ODPS 上走分区裁剪：分区键命中

@@ -52,6 +52,7 @@ def make_input(odps, *, project="cw_manage", exclude=(), tables=None, columns=No
         input_table_enums_max_distinct=100,
     )
     instance._table_references = {}
+    instance._prefixes = {}
     tables = tables if tables is not None else pd.DataFrame([{"table_name": "orders"}])
     columns = columns or {}
 
@@ -383,3 +384,95 @@ def test_a_prefixed_catalog_name_is_describable(odps):
     assert instance._table_references == {"orders": "`orders`"}
     meta = asyncio.run(instance.fetch_column_meta(["orders"]))
     assert meta["orders"]["column_name"].tolist() == ["id", "dt"]
+
+
+def test_column_failure_logs_the_statement_and_the_cause_chain(odps, caplog):
+    """``SqlExecutionError`` 会吞掉不认识的驱动异常，日志得自己走异常链。"""
+    instance = make_input(odps)
+
+    async def fake_sql(statement: str) -> pd.DataFrame:
+        cause = ValueError("ODPS-0130131:[1,6] Table not found - table cw_manage.`d`")
+        raise RuntimeError("Relational SQL execution failed") from cause
+
+    instance.sql = fake_sql
+    with caplog.at_level("WARNING"):
+        meta = asyncio.run(instance.fetch_column_meta(["d"]))
+
+    assert meta == {}
+    assert "ODPS-0130131" in caplog.text
+    assert "DESC `d`" in caplog.text
+
+
+def test_prefixed_name_is_retried_as_a_project_qualified_reference(odps, caplog, monkeypatch):
+    """``proj:tbl`` 里的前缀可能真是 project，裸名失败后按两段名再试一次。"""
+    instance = make_input(
+        odps,
+        tables=pd.DataFrame([{"table_name": "p4_1:orders", "is_dir": None}]),
+        columns={"orders": desc_frame()},
+    )
+    issued: list[str] = []
+
+    async def fake_sql(statement: str) -> pd.DataFrame:
+        issued.append(statement)
+        if "SHOW TABLES" in statement.upper():
+            return pd.DataFrame([{"table_name": "p4_1:orders", "is_dir": None}])
+        if statement == "DESC `p4_1`.`orders`":
+            return desc_frame()
+        raise ValueError("ODPS-0130131:[1,6] Table not found")
+
+    instance.sql = fake_sql
+    monkeypatch.setattr(odps, "_RETRY_PAUSE_SECONDS", 0)
+    tables = asyncio.run(instance.fetch_table_meta())
+    assert list(tables["table_name"]) == ["orders"]
+    assert instance._prefixes == {"orders": "p4_1"}
+
+    with caplog.at_level("WARNING"):
+        meta = asyncio.run(instance.fetch_column_meta(["orders"]))
+
+    assert list(meta["orders"]["column_name"]) == ["id", "dt"]
+    assert "DESC `p4_1`.`orders`" in issued
+    assert instance._table_references["orders"] == "`p4_1`.`orders`"
+    assert "列结构拉取失败" not in caplog.text
+
+
+def test_both_attempts_are_reported_when_the_qualified_retry_fails(odps, caplog, monkeypatch):
+    instance = make_input(odps)
+    instance._prefixes = {"orders": "p4_1"}
+
+    async def fake_sql(statement: str) -> pd.DataFrame:
+        if "SHOW TABLES" in statement.upper():
+            return pd.DataFrame([{"table_name": "orders"}])
+        raise ValueError("ODPS-0130131:[1,6] Table not found")
+
+    instance.sql = fake_sql
+    monkeypatch.setattr(odps, "_RETRY_PAUSE_SECONDS", 0)
+    with caplog.at_level("WARNING"):
+        meta = asyncio.run(instance.fetch_column_meta(["orders"]))
+
+    assert meta == {}
+    assert "DESC `orders`" in caplog.text
+    assert "DESC `p4_1`.`orders`" in caplog.text
+    assert "ODPS-0130131" in caplog.text
+
+
+def test_a_transient_desc_failure_is_retried_once(odps, caplog, monkeypatch):
+    """``DESC`` 失败过一次不代表表有问题：第二轮回退能救回来。"""
+    instance = make_input(odps)
+    calls = {"count": 0}
+
+    async def fake_sql(statement: str) -> pd.DataFrame:
+        if "SHOW TABLES" in statement.upper():
+            return pd.DataFrame([{"table_name": "orders"}])
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("Relational SQL execution failed")
+        return desc_frame()
+
+    instance.sql = fake_sql
+    monkeypatch.setattr(odps, "_RETRY_PAUSE_SECONDS", 0)
+    with caplog.at_level("WARNING"):
+        meta = asyncio.run(instance.fetch_column_meta(["orders"]))
+
+    assert list(meta["orders"]["column_name"]) == ["id", "dt"]
+    assert calls["count"] == 2
+    assert "列结构不可用" not in caplog.text

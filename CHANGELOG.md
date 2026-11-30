@@ -57,6 +57,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   last `:` — MaxCompute identifiers cannot contain one — de-duplicates the
   rows that collapse to the same table, and applies the exclusion patterns to
   the bare name.
+- Stop a failed ODPS `DESC` from silently costing a table its columns. A single
+  failing `DESC` only produced `ODPS 列结构拉取失败 <table>: Relational SQL
+  execution failed` — `SqlExecutionError.from_driver` reduces any driver error
+  it does not recognise to that sentence — and the table stayed in the snapshot
+  with no column metadata, so the later `DATASET_FIELDS` stage aborted the whole
+  probe with `物理表缺少列元数据: cw_manage.d`. The adapter patch now logs the
+  statement plus the whole exception chain, retries once, retries a prefixed
+  table as `<prefix>.<table>` (the prefix of a shared `SHOW TABLES` row may be
+  the project or schema), and warns with the list of tables whose columns are
+  missing before the enum probe starts.
 
 ## [0.4.1] - 2026-11-23
 
