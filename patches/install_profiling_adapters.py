@@ -371,7 +371,6 @@ def verify_catalog_patch() -> bool:
         ("DESCRIBE abilities", "hive", "DESC"),
         ("SHOW TABLES; DROP TABLE abilities", "hive", None),
         ("SELECT 1", "hive", None),
-        ("SHOW TABLES IN `cw_manage`", "postgres", None),
     ]
     for statement, dialect, expected in cases:
         actual = catalog_statements.catalog_keyword(statement, dialect)
@@ -382,6 +381,27 @@ def verify_catalog_patch() -> bool:
                 file=sys.stderr,
             )
             return False
+
+    # The keyword check deliberately ignores the dialect: sqlglot parses
+    # ``SHOW TABLES IN `x``` as a ``Command`` under postgres as well. What
+    # keeps the relaxation ODPS-only is this backend gate, so that is what
+    # the build has to pin.
+    from context_manager.sql.config import RdbBackend
+
+    if catalog_statements._ALLOWED_BACKENDS != frozenset({RdbBackend.ODPS}):
+        print(
+            "ERROR: the catalog patch is not limited to the ODPS backend "
+            f"({sorted(catalog_statements._ALLOWED_BACKENDS)})",
+            file=sys.stderr,
+        )
+        return False
+    if catalog_statements._METADATA_ZONE != "metadata":
+        print(
+            "ERROR: the catalog patch is not limited to the metadata zone "
+            f"({catalog_statements._METADATA_ZONE!r})",
+            file=sys.stderr,
+        )
+        return False
     print("  SQL admission patch: catalog statements accepted, queries untouched")
     return True
 

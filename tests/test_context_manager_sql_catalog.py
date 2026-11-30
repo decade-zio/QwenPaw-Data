@@ -120,6 +120,19 @@ def test_catalog_keyword_only_covers_the_whitelisted_statements(catalog):
         assert catalog.catalog_keyword(f"{keyword} x", "hive") is None
 
 
+def test_dialect_alone_does_not_gate_the_catalog_statements(catalog):
+    # sqlglot 在 postgres 方言下也把 ``SHOW TABLES IN `x``` 解析成 Command
+    # （mysql 方言下则直接解析失败），方言既拦不住也放不稳，
+    # 所以「放不放行」只能由后端 + zone 决定（见 test_only_odps_is_allowed），
+    # 构建期校验也不要拿方言当守门条件。
+    assert catalog.catalog_keyword("SHOW TABLES IN `cw_manage`", "postgres") == "SHOW"
+    for dialect in ("hive", "mysql", "postgres", "spark"):
+        assert catalog.catalog_keyword("SHOW TABLES IN `cw_manage`", dialect) in {
+            "SHOW",
+            None,
+        }
+
+
 def test_only_odps_is_allowed(catalog):
     assert catalog._ALLOWED_BACKENDS == frozenset({FakeRdbBackend.ODPS})
     assert catalog._DIALECTS == {FakeRdbBackend.ODPS: "hive"}
