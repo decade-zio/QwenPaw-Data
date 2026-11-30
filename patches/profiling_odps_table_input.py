@@ -156,6 +156,20 @@ def _names_of(frame: pd.DataFrame, column: object) -> pd.Series:
     return frame[column].fillna("").astype(str).str.strip()
 
 
+def _bare_name(value: str) -> str:
+    """取冒号后面那一段：``p4_269925329097147193:ods_cw_tbl`` → ``ods_cw_tbl``。
+
+    ``SHOW TABLES`` 在部分项目上把前缀和表名拼在一列里返回——前缀是整批
+    共用的（分区/工作区标识），后缀才是表名。MaxCompute 的标识符不含冒号，
+    所以冒号只能是分隔符；不剥掉它，``DESC`` 会把整串当成表名，服务端回
+    ``Table not found``。
+    """
+    text = str(value).strip()
+    if ":" in text:
+        return text.rpartition(":")[2].strip()
+    return text
+
+
 def shape_tables(
     frame: pd.DataFrame | None,
     *,
@@ -183,6 +197,15 @@ def shape_tables(
         )
         return pd.DataFrame(columns=list(_TABLE_CONTRACT))
     names = _names_of(out, name_column)
+    fronted = names.map(_bare_name)
+    changed = fronted.ne(names)
+    if changed.any():
+        logger.info(
+            "ODPS 表清单里的名字带前缀，取冒号后一段作表名（例：%s -> %s）",
+            names[changed].iloc[0],
+            fronted[changed].iloc[0],
+        )
+    names = fronted
     keep = ~names.str.lower().isin(_BLANK_NAMES)
     if not keep.any():
         logger.warning(
@@ -197,6 +220,8 @@ def shape_tables(
         keep &= ~names.map(lambda value: matches_like(value, pattern))
     out = out[keep].copy()
     out["table_name"] = names[keep]
+    # 剥掉前缀后可能撞名（同一张表被不同分区各列一行），只留一条。
+    out = out.drop_duplicates(subset=["table_name"], keep="first")
     comment_column = _column_key(out, _TABLE_COMMENT_COLUMNS)
     out["table_comment"] = out[comment_column] if comment_column is not None else None
     out["object_type"] = "TABLE"

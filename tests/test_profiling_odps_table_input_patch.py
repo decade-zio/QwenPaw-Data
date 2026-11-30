@@ -347,3 +347,39 @@ def test_an_unnamed_catalog_column_still_yields_describable_tables(odps):
     meta = asyncio.run(instance.fetch_column_meta(frame["table_name"].tolist()))
     assert sorted(meta) == ["orders", "users"]
     assert meta["orders"]["column_name"].tolist() == ["id", "dt"]
+
+
+def test_shape_tables_strips_a_prefixed_name_and_keeps_one_row_per_table(odps):
+    """现场形态：``SHOW TABLES`` 把前缀和表名拼成 ``<前缀>:<表名>``。"""
+    raw = pd.DataFrame(
+        [
+            {"table_name": "p4_1:orders", "comment": "订单"},
+            {"table_name": "p4_2:orders", "comment": "订单"},
+            {"table_name": "p4_1:users", "comment": "用户"},
+        ]
+    )
+    shaped = odps.shape_tables(raw, project="cw_manage")
+    assert shaped["table_name"].tolist() == ["orders", "users"]
+    assert shaped["table_fullname"].tolist() == [
+        "cw_manage.orders",
+        "cw_manage.users",
+    ]
+
+
+def test_exclusions_apply_to_the_bare_name(odps):
+    raw = pd.DataFrame([{"table_name": "p4_1:tmp_orders"}])
+    shaped = odps.shape_tables(raw, project="p", exclude_patterns=["tmp_%"])
+    assert shaped.empty
+
+
+def test_a_prefixed_catalog_name_is_describable(odps):
+    instance = make_input(
+        odps,
+        tables=pd.DataFrame({"column_1": ["p4_269925329097147193:orders"]}),
+        columns={"orders": desc_frame()},
+    )
+    frame = asyncio.run(instance.fetch_table_meta())
+    assert frame["table_name"].tolist() == ["orders"]
+    assert instance._table_references == {"orders": "`orders`"}
+    meta = asyncio.run(instance.fetch_column_meta(["orders"]))
+    assert meta["orders"]["column_name"].tolist() == ["id", "dt"]

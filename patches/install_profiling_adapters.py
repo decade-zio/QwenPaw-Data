@@ -470,6 +470,20 @@ def verify_odps_adapter() -> bool:
             file=sys.stderr,
         )
         return False
+    # ``SHOW TABLES`` may glue a shared prefix onto the table name
+    # (``p4_...:ods_x``). ``DESC`` needs the bare name, or the service answers
+    # ``Table not found`` for every row.
+    prefixed = table_input_odps.shape_tables(
+        pd.DataFrame({"table_name": ["p4_1:orders", "p4_2:orders"]}),
+        project="cw_manage",
+    )
+    if prefixed["table_name"].tolist() != ["orders"]:
+        print(
+            "ERROR: ODPS table shaping kept a catalog prefix in the name: "
+            f"{prefixed}",
+            file=sys.stderr,
+        )
+        return False
     print("  ODPS adapter: catalog rows shaped into the table/column contract")
     return True
 

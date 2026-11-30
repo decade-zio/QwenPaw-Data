@@ -49,6 +49,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   column names case-insensitively across the known aliases, falls back to the
   only column when there is exactly one, drops blank names (and refuses to
   describe one), and logs the raw columns when nothing matches.
+- Stop asking ODPS to `DESC` a name that is not a table. Some projects return
+  `SHOW TABLES` rows as `<prefix>:<table>` (one shared prefix per batch), so
+  every `DESC` went out as `DESC \`<prefix>:<table>\`` and the service answered
+  `ODPS-0130131: Table not found`; the run then had no columns, no tables and
+  no business domains. The same adapter patch now keeps the segment after the
+  last `:` — MaxCompute identifiers cannot contain one — de-duplicates the
+  rows that collapse to the same table, and applies the exclusion patterns to
+  the bare name.
 
 ## [0.4.1] - 2026-11-23
 
