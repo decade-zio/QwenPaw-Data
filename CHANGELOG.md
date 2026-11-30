@@ -6,6 +6,40 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Stop the `DATASET_FIELDS` stage from failing on a physical Dataset source
+  that is not valid SQL. The pass-through pointer is written from the table
+  snapshot as a plain name — `new-api.abilities`, because a MySQL database
+  name may contain `-` — but it was re-parsed as a table reference while the
+  snapshot catalogue was built, so one such Dataset aborted the whole probe
+  with `Failed to parse 'new-api.abilities' into <class 'Table'>`.
+  `patches/profiling_dataset_source.py` is installed into the released package
+  at image build (like the MySQL/ODPS adapters): it quotes the names that are
+  not SQL before handing them to the upstream resolver, and passes every
+  other source through unchanged.
+- Stop the ODPS `BIZ_DOMAIN`/`DATASET` probe from failing before it reaches the
+  database. The ODPS adapter reads metadata with catalog statements
+  (`SHOW TABLES IN <project>`, `DESC <table>`), but the SQL admission layer
+  only admits a single read-only `Query`, so the probe aborted with
+  `SqlAdmissionError: SQL could not be parsed` — and the discovery statement
+  itself wrapped `SHOW` in a `SELECT ... FROM ( ... ) t` subquery that no
+  dialect parses. `patches/context_manager_sql_catalog.py` admits the three
+  catalog keywords for the ODPS backend in the metadata zone only, and
+  `patches/profiling_odps_table_input.py` now issues the bare statements while
+  shaping their rows into the `table_meta`/`column_meta` contract, and its enum
+  probe prunes to the latest partition (`WHERE part = (SELECT MAX(part) ...)`,
+  falling back to the whole column with a warning if the project rejects the
+  subquery) so `SELECT DISTINCT` does not scan an entire ODPS table.
+- Stop parsing a MySQL or ODPS datasource's SQL with the PostgreSQL dialect.
+  `AlgoConfig.parser_dialect` defaults to `postgres` and the profiling config
+  is built without overriding it, so a Dataset source written as real SQL —
+  `SELECT ... FROM \`new-api\`.\`abilities\`` — never parsed on a MySQL
+  datasource. `patches/profiling_algo_parser_dialect.py` derives the dialect
+  from the datasource type (`mysql`/`tidb` -> `mysql`, `odps`/`maxcompute` ->
+  `hive`, and so on) whenever the caller does not pass one, leaving an
+  explicit `parser_dialect` untouched.
+
 ## [0.4.1] - 2026-11-23
 
 ### Added

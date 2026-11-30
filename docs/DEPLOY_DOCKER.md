@@ -440,6 +440,12 @@ DATASET_DERIVED_FROM_TABLES_INCLUDE_PATTERNS=["table%","fact_%"]
 白名单匹配的是**不带 schema 的对象名**，所以表名必须是短名 —— MySQL 适配器因此
 与 PG 版保持一致：`table_name` 存短名，`table_fullname` 存 `database.table`。
 
+MySQL 的库名可以带 `-`（`new-api.abilities`），`database.table` 因此**不是合法
+SQL**。`patches/profiling_dataset_source.py` 在构建时用引号把它改写成合法引用
+（`"new-api"."abilities"`，引号按方言生成）再交给探查引擎，所以这类库名不会让
+DATASET_FIELDS 失败；本来就能解析的 source 原样透传，快照里不存在的名字仍然
+整批原子失败，不会写出半份候选。
+
 ### 阶段状态与人工审核
 
 探查不是一把梭。阶段状态机是：
@@ -470,13 +476,16 @@ KeyError: 'mysql'
 
 ### 补丁内容
 
-`patches/` 下的四个文件在镜像构建时（`pip install` 之后）装进已安装的包：
+`patches/` 下的文件在镜像构建时（`pip install` 之后）装进已安装的包：
 
 | 文件 | 作用 |
 | --- | --- |
 | `profiling_mysql_table_input.py` | MySQL 表层适配器 |
 | `profiling_odps_table_input.py` | ODPS 表层适配器 |
 | `profiling_mysql_odps_executors.py` | 两个方言的自建 SQL 执行器 |
+| `profiling_dataset_source.py` | Dataset 物理 source 按名字解析（`new-api.abilities`） |
+| `context_manager_sql_catalog.py` | ODPS 目录语句（`SHOW`/`DESC`）在 metadata zone 放行 |
+| `profiling_algo_parser_dialect.py` | `parser_dialect` 按数据源类型派生（MySQL→`mysql`、ODPS→`hive`） |
 | `install_profiling_adapters.py` | 安装并注册，失败则**中断构建** |
 
 为什么还要执行器：包内有一道结构守卫，要求每个被认领的方言键都有对应的自建
@@ -506,11 +515,30 @@ if _unbacked:
 最接近 schema 的对应物，表名按 `project.table` 产出，与语义层自动探查的拼装
 口径一致。
 
-两者都**不做分区裁剪**（枚举探查走全表），也**不按表名后缀归并分区表**——
-归并出的基表名在库里并不存在。
+这两条都是**目录语句**，不是 `SELECT`：准入层只放行单条只读 Query，`SHOW`
+被 sqlglot 解析成 `exp.Command`、`DESC` 成 `exp.Describe`，于是探查在发给
+ODPS 之前就被拒了（`SqlAdmissionError: SQL could not be parsed`）。旧版还把
+`SHOW TABLES` 套进 `SELECT ... FROM ( SHOW ... ) t` 去过滤，那不是合法 SQL，
+任何方言都解析不了。
+
+因此 `context_manager_sql_catalog.py` 只对 **ODPS 后端 + metadata zone**
+放行 `SHOW` / `DESC` / `DESCRIBE`，仍然要求单条语句、其余后端与写语句不变；
+此时 SQL 原样下发（ODPS 连接器自己 `run_sql`，没有可改写的表达式）。别名、
+`is_dir` 过滤、系统表前缀、排除模式、排序与 `table_fullname` 拼装都改在
+`shape_tables()` / `shape_columns()` 里做，语义与旧 SQL 等价。
+
+两者都**不按表名后缀归并分区表**——归并出的基表名在库里并不存在。
+
+枚举采样（`input_table_enums_enabled`）在 ODPS 上走分区裁剪：分区键命中
+`dt` / `ds` / `date_id` 时探查 `WHERE part = (SELECT MAX(part) FROM tbl)` 的
+最新分区；`MAX()` 子查询若被项目拒绝，适配器会记一条 warning 并退回全列探查
+（结果正确，代价是整列扫描）。`LIMIT` 只截断返回值，**不减少扫描量**——ODPS
+按扫描字节计费，`SELECT DISTINCT` 仍需读完所选列。
 
 > ODPS 的查询按扫描量计费。枚举采样建议关掉：
-> `input_table_enums_enabled=false`。
+> `input_table_enums_enabled=false`；确需采样就调小
+> `input_table_enums_max_distinct`（默认 101）与 `input_table_enums_workers`
+> （默认 8），并留意每列一条 `DISTINCT` 的乘数。
 
 ### 验证
 
@@ -521,6 +549,18 @@ from profiling.algo.inputs.table_input_base import TableInput
 from profiling.algo.sql import SqlExecutor
 print(sorted(TableInput._registry))
 print(sorted(SqlExecutor._registry))"
+
+# 准入补丁是否装上（构建期已校验，这里可复核）
+docker exec qwenpaw-data-app python -c '
+from context_manager.sql.query import SqlQueryService
+print(SqlQueryService._prepare.__module__)'
+# 期望输出：context_manager.sql.catalog_statements
+
+# 方言补丁是否装上：mysql 数据源应派生 mysql 方言
+docker exec qwenpaw-data-app python -c '
+from profiling.algo import AlgoConfig
+print(AlgoConfig.build(datasource_id="demo", datasource_type="mysql").parser_dialect)'
+# 期望输出：mysql
 ```
 
 实测 MySQL 探查（BIZ_DOMAIN 阶段）：
