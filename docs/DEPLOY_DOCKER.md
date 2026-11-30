@@ -527,6 +527,14 @@ ODPS 之前就被拒了（`SqlAdmissionError: SQL could not be parsed`）。旧�
 `is_dir` 过滤、系统表前缀、排除模式、排序与 `table_fullname` 拼装都改在
 `shape_tables()` / `shape_columns()` 里做，语义与旧 SQL 等价。
 
+目录语句的**列名由服务端决定**：大小写不固定，有的项目还在 `SHOW TABLES`
+里只回一列且没有列名（连接层把它落成 `column_1`）。所以 `shape_tables()` /
+`shape_columns()` 按候选名忽略大小写找列（`table_name`/`tbl_name`/`name`、
+`col_name`/`column_name`、`type`/`data_type`、`comment`/`description` 等），
+只有一列时直接认那一列，空名一律丢弃，一个都对不上就记一条 warning 把服务端
+真实列名打出来并返回空契约表。反过来，`DESC ``` `` 这种空标识符不会再发出
+去——服务端只会回一句 `empty identifier is not allowed`，看不出是哪一步错的。
+
 两者都**不按表名后缀归并分区表**——归并出的基表名在库里并不存在。
 
 枚举采样（`input_table_enums_enabled`）在 ODPS 上走分区裁剪：分区键命中

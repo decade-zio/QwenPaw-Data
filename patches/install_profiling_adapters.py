@@ -447,6 +447,29 @@ def verify_odps_adapter() -> bool:
     if columns["column_name"].tolist() != ["id", "dt"]:
         print(f"ERROR: ODPS column shaping returned {columns}", file=sys.stderr)
         return False
+    # Some projects answer ``SHOW TABLES`` with a single unnamed column (the
+    # connection layer lands it as ``column_1``). Shaping must still read the
+    # names: a blank name goes out as ``DESC ``` `` and the probe silently
+    # comes back with zero tables.
+    unnamed = table_input_odps.shape_tables(
+        pd.DataFrame({"column_1": ["orders"]}), project="cw_manage"
+    )
+    if unnamed["table_name"].tolist() != ["orders"]:
+        print(
+            f"ERROR: ODPS table shaping lost an unnamed catalog column: {unnamed}",
+            file=sys.stderr,
+        )
+        return False
+    unnamed_columns = table_input_odps.shape_columns(
+        pd.DataFrame({"column_1": ["id", "dt"]})
+    )
+    if unnamed_columns["column_name"].tolist() != ["id", "dt"]:
+        print(
+            "ERROR: ODPS column shaping lost an unnamed catalog column: "
+            f"{unnamed_columns}",
+            file=sys.stderr,
+        )
+        return False
     print("  ODPS adapter: catalog rows shaped into the table/column contract")
     return True
 

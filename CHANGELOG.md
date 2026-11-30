@@ -39,6 +39,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the datasource type (`mysql`/`tidb` -> `mysql`, `odps`/`maxcompute` ->
   `hive`, and so on) whenever the caller does not pass one, leaving an
   explicit `parser_dialect` untouched.
+- Stop losing the whole ODPS table list when `SHOW TABLES` names its column
+  something unexpected. Some projects answer with a single unnamed column (the
+  connection layer lands it as `column_1`), so shaping found no `table_name`
+  column and filled every row with an empty string; the probe then issued
+  `DESC ``` `` and the service replied
+  `ODPS-0130161: empty identifier is not allowed`, leaving `0` tables and `0`
+  business domains. `patches/profiling_odps_table_input.py` now matches catalog
+  column names case-insensitively across the known aliases, falls back to the
+  only column when there is exactly one, drops blank names (and refuses to
+  describe one), and logs the raw columns when nothing matches.
 
 ## [0.4.1] - 2026-11-23
 

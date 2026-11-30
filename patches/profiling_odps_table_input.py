@@ -63,9 +63,18 @@ _COLUMN_CONTRACT: tuple[str, ...] = (
     "column_comment",
 )
 
-#: ``SHOW TABLES`` / ``DESC`` 的列名到契约列名的映射。
-_TABLE_RENAMES = {"comment": "table_comment"}
-_COLUMN_RENAMES = {"col_name": "column_name", "type": "data_type", "comment": "column_comment"}
+#: ``SHOW TABLES`` / ``DESC`` 的列名由服务端决定：大小写不固定，有的项目
+#: 回 ``table_name``，有的一列都没有名字（连接层会落成 ``column_1``）。
+#: 所以按候选名找列，找不到再看是不是单列。
+_TABLE_NAME_COLUMNS: tuple[str, ...] = ("table_name", "tbl_name", "name", "object_name")
+_TABLE_COMMENT_COLUMNS: tuple[str, ...] = ("table_comment", "comment", "description")
+_TABLE_DIR_COLUMNS: tuple[str, ...] = ("is_dir", "is_directory", "dir")
+_COLUMN_NAME_COLUMNS: tuple[str, ...] = ("col_name", "column_name", "name")
+_COLUMN_TYPE_COLUMNS: tuple[str, ...] = ("type", "data_type", "typ")
+_COLUMN_COMMENT_COLUMNS: tuple[str, ...] = ("column_comment", "comment", "description")
+
+#: 空名判定：``astype(str)`` 会把缺失值变成这些字面量，它们都不是表名。
+_BLANK_NAMES = frozenset({"", "nan", "none", "<na>", "nat", "null"})
 
 #: ``SHOW TABLES IN <project>``：原样取行，别名与过滤在 pandas 里做。
 _SQL_TABLES = """
@@ -106,11 +115,45 @@ def _as_flag(series: pd.Series) -> pd.Series:
     )
 
 
-def _column_or(frame: pd.DataFrame, name: str, default: object) -> pd.Series:
-    """取列；缺列时返回同索引的常量序列。"""
-    if name in frame.columns:
-        return frame[name]
-    return pd.Series([default] * len(frame), index=frame.index)
+def _column_key(
+    frame: pd.DataFrame,
+    candidates: "tuple[str, ...]",
+) -> object | None:
+    """按候选名找真实列名：忽略首尾空白与大小写。"""
+    lookup: dict[str, object] = {}
+    for column in frame.columns:
+        lookup.setdefault(str(column).strip().lower(), column)
+    for candidate in candidates:
+        column = lookup.get(candidate)
+        if column is not None:
+            return column
+    return None
+
+
+def _name_column(
+    frame: pd.DataFrame,
+    candidates: "tuple[str, ...]",
+) -> object | None:
+    """找「名字列」：按候选名找，找不到而只有一列时就用那一列。
+
+    ``SHOW TABLES`` 与 ``DESC`` 在部分 MaxCompute 项目上返回单列、且列名
+    不可用（连接层落成 ``column_1``）；那种情况下这一列只能是我们要的名字。
+    宁可认它，也别拿空串去发 ``DESC ``` `` —— 服务端会回「empty identifier
+    is not allowed」。
+    """
+    column = _column_key(frame, candidates)
+    if column is None and len(frame.columns) == 1:
+        return frame.columns[0]
+    return column
+
+
+def _names_of(frame: pd.DataFrame, column: object) -> pd.Series:
+    """取名字列并统一成去空白字符串。
+
+    先 ``fillna`` 再 ``astype(str)``：pandas 3 的字符串列会把缺失值保留成
+    ``NaN``，直接 ``astype(str)`` 得不到 ``"nan"`` 那种可判定的字面量。
+    """
+    return frame[column].fillna("").astype(str).str.strip()
 
 
 def shape_tables(
@@ -128,18 +171,34 @@ def shape_tables(
     if frame is None or len(frame) == 0:
         return pd.DataFrame(columns=list(_TABLE_CONTRACT))
     out = frame.copy()
-    if "is_dir" in out.columns:
-        out = out[~_as_flag(out["is_dir"])]
-    names = _column_or(out, "table_name", "").astype(str)
-    keep = pd.Series(True, index=out.index)
+    dir_column = _column_key(out, _TABLE_DIR_COLUMNS)
+    if dir_column is not None:
+        out = out[~_as_flag(out[dir_column])]
+    name_column = _name_column(out, _TABLE_NAME_COLUMNS)
+    if name_column is None:
+        logger.warning(
+            "ODPS 表清单里找不到表名列：SHOW TABLES 返回 %d 行、列 %s",
+            len(frame),
+            list(frame.columns),
+        )
+        return pd.DataFrame(columns=list(_TABLE_CONTRACT))
+    names = _names_of(out, name_column)
+    keep = ~names.str.lower().isin(_BLANK_NAMES)
+    if not keep.any():
+        logger.warning(
+            "ODPS 表清单里没有可用表名：SHOW TABLES 返回 %d 行、列 %s",
+            len(frame),
+            list(frame.columns),
+        )
+        return pd.DataFrame(columns=list(_TABLE_CONTRACT))
     if system_table_prefix:
         keep &= ~names.str.startswith(system_table_prefix)
     for pattern in exclude_patterns:
         keep &= ~names.map(lambda value: matches_like(value, pattern))
     out = out[keep].copy()
     out["table_name"] = names[keep]
-    out = out.rename(columns={k: v for k, v in _TABLE_RENAMES.items() if k in out})
-    out["table_comment"] = _column_or(out, "table_comment", None)
+    comment_column = _column_key(out, _TABLE_COMMENT_COLUMNS)
+    out["table_comment"] = out[comment_column] if comment_column is not None else None
     out["object_type"] = "TABLE"
     out["view_definition"] = None
     out = out.sort_values("table_name", kind="mergesort")
@@ -156,20 +215,28 @@ def shape_columns(frame: pd.DataFrame | None) -> pd.DataFrame:
     """
     if frame is None or len(frame) == 0:
         return empty_column_meta()
-    out = frame.rename(
-        columns={k: v for k, v in _COLUMN_RENAMES.items() if k in frame.columns}
-    )
-    if "column_name" not in out.columns:
+    out = frame.copy()
+    name_column = _name_column(out, _COLUMN_NAME_COLUMNS)
+    if name_column is None:
+        logger.warning(
+            "ODPS 列结构里找不到列名列：DESC 返回 %d 行、列 %s",
+            len(frame),
+            list(frame.columns),
+        )
         return empty_column_meta()
-    names = out["column_name"].astype(str).str.strip()
-    keep = names.ne("") & ~names.str.startswith("#")
+    names = _names_of(out, name_column)
+    keep = ~names.str.lower().isin(_BLANK_NAMES) & ~names.str.startswith("#")
     out = out[keep].copy()
     if out.empty:
         return empty_column_meta()
     out["column_name"] = names[keep]
     out = out.drop_duplicates(subset=["column_name"], keep="first")
-    out["data_type"] = _column_or(out, "data_type", "").astype(str)
-    out["column_comment"] = _column_or(out, "column_comment", "").astype(str)
+    type_column = _column_key(out, _COLUMN_TYPE_COLUMNS)
+    out["data_type"] = out[type_column].astype(str) if type_column is not None else ""
+    comment_column = _column_key(out, _COLUMN_COMMENT_COLUMNS)
+    out["column_comment"] = (
+        out[comment_column].astype(str) if comment_column is not None else ""
+    )
     # ODPS 的 ``DESC`` 不表达可空性与主键：不猜，按「可空、非主键」记录。
     out["is_nullable"] = "Y"
     out["is_primary"] = "N"
@@ -237,6 +304,15 @@ class OdpsSourceTableInput(SqlTableInput):
         不能复用基类实现：那里假定 SQL 直接产出契约列名，而 ``DESC`` 的
         列名是 ``col_name`` / ``type`` / ``comment``，也没有可空性。
         """
+        requested = [str(name).strip() for name in table_names]
+        requested = [name for name in requested if name.lower() not in _BLANK_NAMES]
+        if len(requested) != len(table_names):
+            logger.warning(
+                "ODPS 列结构拉取跳过 %d 个空表名（表清单里混进了空行）",
+                len(table_names) - len(requested),
+            )
+        if not requested:
+            return {}
         sem = asyncio.Semaphore(max(1, self.config.input_table_enums_workers))
 
         async def one(name: str) -> tuple[str, pd.DataFrame]:
@@ -253,7 +329,7 @@ class OdpsSourceTableInput(SqlTableInput):
                 frame["table_name"] = str(name)
                 return name, frame
 
-        pairs = await asyncio.gather(*(one(n) for n in table_names))
+        pairs = await asyncio.gather(*(one(n) for n in requested))
         return {name: frame for name, frame in pairs if len(frame)}
 
     def sql_tables(self) -> str:
@@ -269,7 +345,11 @@ class OdpsSourceTableInput(SqlTableInput):
         """``DESC <table>``。ODPS 的 ``DESC`` 不接受带 project 的两段名，
         这里只取裸表名。
         """
-        bare = str(table_name).rpartition(".")[2] or str(table_name)
+        bare = str(table_name).strip().rpartition(".")[2].strip()
+        if not bare:
+            # 空名字下发会得到 ``DESC ``` ``，服务端只回一句
+            # 「empty identifier is not allowed」，看不出是哪一步错的。
+            raise ValueError("ODPS 列结构需要表名，收到空名字")
         return _SQL_COLUMNS.format(table_literal=self.quote_ident(bare))
 
     def sql_distinct(

@@ -231,3 +231,119 @@ def test_enum_probe_falls_back_when_pruning_is_rejected(odps, caplog):
     assert len(seen) == 2
     assert "MAX(" in seen[0]
     assert "分区裁剪失败" in caplog.text
+
+
+# ===========================================================================
+# 目录语句的列名：服务端说了算
+# ===========================================================================
+
+
+def test_shape_tables_reads_a_single_unnamed_column(odps):
+    """``SHOW TABLES`` 只回一列且没有列名时，那一列就是表名。
+
+    连接层会把无名列落成 ``column_1``；旧版按 ``table_name`` 取列，取不到
+    就整列填空串，最后拿空名去 ``DESC ``` ``，服务端回
+    ``empty identifier is not allowed``，一趟探查 0 表 0 候选。
+    """
+    raw = pd.DataFrame({"column_1": ["orders", "users"]})
+    shaped = odps.shape_tables(raw, project="cw_manage")
+    assert shaped["table_name"].tolist() == ["orders", "users"]
+    assert shaped["table_fullname"].tolist() == [
+        "cw_manage.orders",
+        "cw_manage.users",
+    ]
+    assert list(shaped.columns) == list(odps._TABLE_CONTRACT)
+
+
+def test_shape_tables_matches_column_names_case_insensitively(odps):
+    raw = pd.DataFrame(
+        [
+            {"TABLE_NAME": "orders", "COMMENT": "订单", "IS_DIR": "false"},
+            {"TABLE_NAME": "sub", "COMMENT": "", "IS_DIR": "true"},
+        ]
+    )
+    shaped = odps.shape_tables(raw, project="p")
+    assert shaped["table_name"].tolist() == ["orders"]
+    assert shaped["table_comment"].tolist() == ["订单"]
+
+
+def test_shape_tables_drops_rows_without_a_name(odps):
+    raw = pd.DataFrame(
+        [
+            {"table_name": "orders", "comment": ""},
+            {"table_name": "   ", "comment": ""},
+            {"table_name": None, "comment": ""},
+        ]
+    )
+    shaped = odps.shape_tables(raw, project="p")
+    assert shaped["table_name"].tolist() == ["orders"]
+
+
+def test_shape_tables_without_a_name_column_warns_and_stays_empty(odps, caplog):
+    raw = pd.DataFrame([{"foo": "orders", "bar": "x"}])
+    with caplog.at_level("WARNING"):
+        shaped = odps.shape_tables(raw, project="p")
+    assert shaped.empty
+    assert list(shaped.columns) == list(odps._TABLE_CONTRACT)
+    assert "找不到表名列" in caplog.text
+    # 诊断信息里要带服务端真实列名，否则没法判断该认哪一列。
+    assert "foo" in caplog.text
+
+
+def test_shape_columns_reads_upper_case_desc_columns(odps):
+    raw = pd.DataFrame(
+        [
+            {"COL_NAME": "id", "TYPE": "bigint", "COMMENT": "主键"},
+            {"COL_NAME": "dt", "TYPE": "string", "COMMENT": "分区键"},
+        ]
+    )
+    shaped = odps.shape_columns(raw)
+    assert shaped["column_name"].tolist() == ["id", "dt"]
+    assert shaped["data_type"].tolist() == ["bigint", "string"]
+    assert shaped["column_comment"].tolist() == ["主键", "分区键"]
+
+
+def test_shape_columns_reads_a_single_unnamed_column(odps):
+    shaped = odps.shape_columns(pd.DataFrame({"column_1": ["id", "dt"]}))
+    assert shaped["column_name"].tolist() == ["id", "dt"]
+    assert shaped["data_type"].tolist() == ["", ""]
+
+
+def test_fetch_column_meta_never_describes_an_empty_name(odps, caplog):
+    """空表名必须在发 SQL 之前剔除，不能让 ``DESC ``` `` 打到服务端。"""
+    seen: list[str] = []
+    instance = make_input(odps, columns={"orders": desc_frame()})
+
+    async def fake_sql(statement: str) -> pd.DataFrame:
+        seen.append(statement)
+        return desc_frame()
+
+    instance.sql = fake_sql
+    with caplog.at_level("WARNING"):
+        meta = asyncio.run(instance.fetch_column_meta(["orders", "", "  "]))
+
+    assert list(meta) == ["orders"]
+    assert all("``" not in statement for statement in seen)
+    assert "空表名" in caplog.text
+
+
+def test_sql_columns_rejects_an_empty_table_name(odps):
+    instance = make_input(odps)
+    with pytest.raises(ValueError, match="空名字"):
+        instance.sql_columns("")
+    with pytest.raises(ValueError, match="空名字"):
+        instance.sql_columns("cw_manage.")
+
+
+def test_an_unnamed_catalog_column_still_yields_describable_tables(odps):
+    """端到端复现现场：``SHOW TABLES`` 只回一列无名数据 → 仍能 ``DESC``。"""
+    instance = make_input(
+        odps,
+        tables=pd.DataFrame({"column_1": ["orders", "users"]}),
+        columns={"orders": desc_frame(), "users": desc_frame()},
+    )
+    frame = asyncio.run(instance.fetch_table_meta())
+    assert frame["table_name"].tolist() == ["orders", "users"]
+    meta = asyncio.run(instance.fetch_column_meta(frame["table_name"].tolist()))
+    assert sorted(meta) == ["orders", "users"]
+    assert meta["orders"]["column_name"].tolist() == ["id", "dt"]
