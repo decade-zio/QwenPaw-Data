@@ -67,6 +67,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   table as `<prefix>.<table>` (the prefix of a shared `SHOW TABLES` row may be
   the project or schema), and warns with the list of tables whose columns are
   missing before the enum probe starts.
+- Stop one Dataset without column metadata from failing the whole
+  `DATASET_FIELDS` stage. When the physical table is in the snapshot but its
+  `column_meta` is empty — the table structure was never read, e.g. an ODPS
+  `DESC` that failed — the upstream resolver raises
+  `物理表缺少列元数据: <table>` and the provider aborts the batch, so a single
+  stale or inaccessible table costs every other Dataset its fields.
+  `patches/profiling_dataset_source.py` now answers that case with an empty
+  field list plus a warning, while every other resolution error (unknown table,
+  bad SQL, duplicate output names) still fails the batch as before.
 
 ## [0.4.1] - 2026-11-23
 

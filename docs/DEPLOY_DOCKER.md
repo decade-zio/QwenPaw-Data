@@ -554,6 +554,16 @@ ODPS 之前就被拒了（`SqlAdmissionError: SQL could not be parsed`）。旧�
 它们」），而不是等到 `DATASET_FIELDS` 阶段才以
 `物理表缺少列元数据: <project>.<table>` 整批失败。
 
+**一张表缺列元数据，不该拖垮整批 `DATASET_FIELDS`**：上游的
+`dataset_source_columns()` 在「表在快照里、`column_meta` 却是空的」时抛
+`物理表缺少列元数据: <表>`，而 `probe_datasets_fields()` 是整批原子失败——一条
+过期或没权限的表，会让其余几十个 dataset 的字段候选全部丢掉。这与「坏
+source」不同：坏 source 是语义层写错了，应该整批失败；缺列元数据是**取数侧**
+没读到，属可降级。所以 `profiling_dataset_source.py` 只拦这一种错误：告警并
+返回空字段表，其余解析错误（找不到物理表、SQL 解析失败、输出列重复）照旧
+抛错。被跳过的 dataset 会落一条 warning，稍后用
+`INPUT_TABLE_EXCLUDE_PATTERNS` 排掉对应用表即可。
+
 两者都**不按表名后缀归并分区表**——归并出的基表名在库里并不存在。
 
 枚举采样（`input_table_enums_enabled`）在 ODPS 上走分区裁剪：分区键命中

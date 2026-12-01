@@ -520,6 +520,13 @@ def verify_dataset_source_patch() -> bool:
     from profiling.algo.snapshots import TableSnapshot
 
     patched = f"{HANDLERS_PACKAGE}.{DATASET_SOURCE_PATCH}"
+    module = sys.modules.get(patched)
+    if module is None or not hasattr(module, "_MISSING_COLUMNS"):
+        print(
+            "ERROR: the Dataset source patch lost its missing-column tolerance",
+            file=sys.stderr,
+        )
+        return False
     if dataset_fields.dataset_source_columns.__module__ != patched:
         print(
             "ERROR: dataset_source_columns is not patched "

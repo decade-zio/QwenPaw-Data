@@ -149,3 +149,42 @@ def test_parseable_sources_match_upstream_exactly(patch):
         expected = upstream(source, tables, dialect="postgres")
         got = patch.dataset_source_columns(source, tables, dialect="postgres")
         pd.testing.assert_frame_equal(got, expected)
+
+
+
+def _missing_columns_error() -> ValueError:
+    return ValueError(
+        "无法按 Dataset source 解析 dataset_field: 物理表缺少列元数据: cw_manage.d"
+    )
+
+
+def test_a_table_without_column_metadata_is_skipped_not_fatal(patch, monkeypatch, caplog):
+    """一条 dataset 的物理表没列元数据时，不该把整批 DATASET_FIELDS 拖垮。"""
+
+    def broken(source, tables, *, dialect="postgres"):
+        raise _missing_columns_error()
+
+    monkeypatch.setattr(patch, "_ORIGINAL", broken)
+    with caplog.at_level("WARNING"):
+        frame = patch.dataset_source_columns(
+            "new-api.abilities", snapshot(), dialect="postgres"
+        )
+
+    assert frame.empty
+    assert list(frame.columns) == [
+        "column_name",
+        "data_type",
+        "column_comment",
+        "is_primary",
+        "is_nullable",
+    ]
+    assert "没有列元数据" in caplog.text
+
+
+def test_other_parse_failures_still_propagate(patch, monkeypatch):
+    def broken(source, tables, *, dialect="postgres"):
+        raise ValueError("无法按 Dataset source 解析 dataset_field: 找不到物理表: x")
+
+    monkeypatch.setattr(patch, "_ORIGINAL", broken)
+    with pytest.raises(ValueError, match="找不到物理表"):
+        patch.dataset_source_columns("x", snapshot(), dialect="postgres")

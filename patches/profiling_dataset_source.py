@@ -21,6 +21,7 @@ DATASET_FIELDS 探查随之失败——一个带连字符的库名就能让所�
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 
 import pandas as pd
@@ -31,6 +32,8 @@ try:  # 镜像内：作为 profiling.algo.handlers 的子模块加载
     from . import dataset_fields as _target
 except ImportError:  # 仓库内测试直接从 patches/ 加载本文件，没有包上下文
     from profiling.algo.handlers import dataset_fields as _target
+
+logger = logging.getLogger(__name__)
 
 #: SQL source 最多 3 段（catalog.schema.table），再长就不是表名了。
 _MAX_PARTS = 3
@@ -131,13 +134,14 @@ def _escape_source(source: str, pointers: dict[str, str], dialect: str) -> str:
     return _quoted(text, dialect) or source
 
 
-def dataset_source_columns(
-    source: str,
-    tables,
-    *,
-    dialect: str = "postgres",
-) -> pd.DataFrame:
-    """``profiling.algo.handlers.dataset_fields.dataset_source_columns`` 的补丁版。"""
+#: 上游在「表在快照里、但列元数据是空的」时给的错误前缀。
+_MISSING_COLUMNS = "物理表缺少列元数据"
+
+#: 上游 ``dataset_source_columns`` 的输出列；跳过时保留同样的空表。
+_FIELD_COLUMNS = ("column_name", "data_type", "column_comment", "is_primary", "is_nullable")
+
+
+def _resolve(source: str, tables, dialect: str) -> pd.DataFrame:
     table_meta, pointers = _escaped(tables.table_meta, dialect)
     escaped = _escape_source(source, pointers, dialect)
     if table_meta is tables.table_meta and escaped == source:
@@ -145,6 +149,32 @@ def dataset_source_columns(
     if table_meta is tables.table_meta:
         return _ORIGINAL(escaped, tables, dialect=dialect)
     return _ORIGINAL(escaped, replace(tables, table_meta=table_meta), dialect=dialect)
+
+
+def dataset_source_columns(
+    source: str,
+    tables,
+    *,
+    dialect: str = "postgres",
+) -> pd.DataFrame:
+    """``profiling.algo.handlers.dataset_fields.dataset_source_columns`` 的补丁版。
+
+    除名字转义之外只多做一件事：物理表**在**快照里、列元数据却是空的（表结构
+    没拉到，例如 ODPS 的 ``DESC`` 失败）时，返回空的字段表并告警，而不是让
+    这一条 Dataset 把整批 ``DATASET_FIELDS`` 拖垮——那时一行失败会让其余几十个
+    dataset 的候选全部丢掉。
+    """
+    try:
+        return _resolve(source, tables, dialect)
+    except ValueError as exc:
+        if _MISSING_COLUMNS not in str(exc):
+            raise
+        logger.warning(
+            "Dataset source %r 的表在快照里但没有列元数据，本次跳过它的 "
+            "dataset_field（表结构没拉到，先看探查日志里的表结构告警）",
+            source,
+        )
+        return pd.DataFrame(columns=list(_FIELD_COLUMNS))
 
 
 #: 打补丁前的原函数；重复 import 本模块时保持指向同一个上游实现。
